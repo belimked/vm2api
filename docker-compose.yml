@@ -107,7 +107,9 @@ services:
       KIN_COMPUTER_BIN: ${KIN_COMPUTER_BIN:-/opt/vm2api/bin/kin-computer}
       KIN_AUTO_SYNC_WRAP: ${KIN_AUTO_SYNC_WRAP:-1}
       # 数据库与缓存默认指向本机 127.0.0.1；若外部云库配置了 DATABASE_URL / REDIS_URL 则自动优先生效
-      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-auto}
+      # cus: existing fork installs stay on SQLite (fork tables/columns have no PG migration);
+      # set VM2API_DB_DRIVER=auto|postgres in .env only after scripts/migrate-sqlite-to-pg.mjs.
+      VM2API_DB_DRIVER: ${VM2API_DB_DRIVER:-sqlite}
       DATABASE_URL: ${DATABASE_URL:-}
       DATABASE_HOST: ${DATABASE_HOST:-127.0.0.1}
       DATABASE_PORT: ${VM2API_PG_PORT:-5432}
