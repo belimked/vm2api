@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.5.014+cus — 2026-12-02（定制分支 cus/v1.5.014）
+
+- 由 cus/v1.4.191 合并上游 v1.5.014（676 个非合并提交，38 个冲突文件）。
+- **部署前必读**：上游 compose 自 1.4.192 起带 PostgreSQL/Redis，`VM2API_DB_DRIVER=auto` 加上默认的 `DATABASE_HOST=127.0.0.1` 会把存量实例切到空 PG 库。cus 把 compose 默认值改成 `sqlite`；如要上 PG，先跑 `scripts/migrate-sqlite-to-pg.mjs`，再在 `.env` 里设 `VM2API_DB_DRIVER=auto|postgres`。fork 的 `proxy_geo_checks` 表和 `usage_logs.estimated_input_tokens` 列只有 SQLite 迁移：迁移脚本跳过这张表，PG 写日志时不写这一列。
+- 调度改由 Rust `kin-scheduler` 负责（上游 M3），镜像里新增 Rust 构建阶段。
+  - 删除 cus 的 `pool.seats_follow_concurrency`、面板里的「席位跟随并发」开关和 `seat-planner` 测试。上游 `max_sessions` 默认就等于有效并发。
+  - KVM 槽不按容器 pids 计席位（`slot-capacity`）保留。
+  - 出口巡检暂停（`HOLD_GEO`）保留：hold 会让 `schedulable=false`，Rust 节点配置随之不可调度。换绑出口时清除 geo hold，这一步已改用上游的 `patchVmRecord`。
+- 跟随上游、删除的 cus 改动：
+  - `applyClaudeReset`，上游用 `recordQuotaReset` 处理重置；
+  - `VM2API_CALLER_CACHE_TTL_FILL`，上游 #1772 `fillMissingCacheTtl` 已按路由 TTL 补缺；
+  - `resolveSlotPersonaPreset` 里残留的 `official_cc_passthrough → zero`。
+- 保留并接到上游新结构上的 cus 改动：
+  - 工具审核（403 `tool_use_blocked`）接入上游的 Responses / Codex 重试与租约流程、内核流逐行改写（改为异步）以及 Go egress 路径；
+  - Jev 会话审核读取完整请求体，以保留长粘贴分段审核；
+  - Jev API key 范围：`unified-pre-dispatch` 新增 `apiKeyId` 透传；
+  - 请求体 gzip 归档同时支持 SQLite 和 PG；
+  - OAuth `invalid_grant` 透传，并合并上游新增的 `token_revoked` 等模式；
+  - 槽 MAC，按 slot id 哈希选 OS（排除上游的 cragOnly OS）；
+  - Dockerfile 的 kin-worker 源码构建和国内镜像源（另加上游的 `postgresql-client`）。
+- 测试：Node 单测 559 个文件，与纯上游 v1.5.014 本机逐文件对照，失败清单一致（60 个，原因是本机没有 `kin-scheduler` 二进制、payload、`::1` 等）。`panel-public-boot` 在并发跑时偶发失败，单独跑能过。Go `worker` / `api-kernel` / `redact` / `protofront` 全过。前端没有在本机构建，由镜像构建负责。
+- compose 默认镜像 tag 改为 `cus-v1.5.014`，`sync-upstream.sh` 的分支名同步更新。
+
 ## 1.5.014 — 2026-12-02 · Gemini 模型分档折叠与能力真源、ACP 规范 SSOT 与 CRAGGemini 0.6.4；调度状态收敛到 Rust；0注入计费字段可配置；CRAG 5.0.2 / kin-oauth-auth / cli-node 钉选；PG 核心与前端轮询加固；账号读写镜像统一、每日新会话闸门（默认关）、3-OS 机器画像与会话切换净化
 
 这一版含 31 个合并（#2449、#2452、#2454、#2446、#2447、#2450、#2451、#2455、#2461、#2469、#2470、#2471、#2474、#2476、#2477、#2473、#2466、#2465、#2456、#2467、#2459、#2478、#2475、#2464、#2462、#2458、#2457、#2460、#2441、#2472、#2479），自 v1.5.013 起累积，按“不要积压 PR”的要求合成一版发出。其中 #2446、#2447、#2450、#2451、#2455、#2461、#2475 由另一个会话合入、#2457、#2460、#2441、#2472、#2479 在我的验证出结果之前就由另一个会话合入，我没有在合并前逐个验收，只在合并后用 `dev` 头做了体检（逐条写在对应条目里）；其余在合并前都有含 head SHA 的验收评论。**没有真实流量、没有 `ph24`、没有真实 Antigravity / Codex / Claude 账号的验证**，逐条写在“已知边界”里。
