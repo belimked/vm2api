@@ -14,6 +14,8 @@ const row: UsageLogRow = {
   sessionId: null,
   clientSessionId: null,
   inboundDeviceId: null,
+  promptTokens: 0,
+  estimatedInputTokens: null,
   upstreamStatus: 409,
   providerName: null,
   accountId: null,

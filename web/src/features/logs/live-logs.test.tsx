@@ -148,6 +148,8 @@ function makeLogRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
     sessionId: 'sess-1',
     clientSessionId: null,
     inboundDeviceId: null,
+    promptTokens: 0,
+    estimatedInputTokens: null,
     providerName: 'acct-1',
     accountId: 'acc-1',
     vmId: 'vm-1',
