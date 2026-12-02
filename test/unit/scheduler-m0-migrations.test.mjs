@@ -76,7 +76,8 @@ test('SQLite 071 upgrades pre-071 DB cleanly, preserves existing api_keys, and e
     now,
   )
 
-  const applied = applyMigrations(db)
+  // cus: fork migrations (9xx) apply after upstream's; compare upstream ones only.
+  const applied = applyMigrations(db).filter((f) => !/^9\d\d_/.test(f))
   assert.deepEqual(applied, [
     '071_scheduler_center.sql',
     '072_scheduler_pool_prompt_default.sql',
@@ -762,7 +763,8 @@ test('072 SQLite / 009 PG migrations safely repair untouched legacy vm_pools bac
     "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, config_version, created_at, updated_at) VALUES (?, ?, ?, 1, 'openai', 'passthrough', 1, ?, ?)",
   ).run('pool_openai_pt', 'openai-pt', 'OpenAI Pool', now, now)
 
-  const applied = applyMigrations(db)
+  // cus: fork migrations (9xx) apply after upstream's; compare upstream ones only.
+  const applied = applyMigrations(db).filter((f) => !/^9\d\d_/.test(f))
   assert.deepEqual(applied, [
     '072_scheduler_pool_prompt_default.sql',
     '073_api_endpoint_body_policy_default.sql',

@@ -1325,10 +1325,10 @@ export function seedMockSqlite({ outPath, usageCount = 400, hashSecret = 'mock-v
 
     db.exec('COMMIT')
 
-    // Gather exact counts across all tables
+    // Gather exact counts across all tables (cus: proxy_geo_checks is SQLite-only, not migrated to PG)
     const tables = db
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_legacy' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_legacy' AND name <> 'proxy_geo_checks' ORDER BY name",
       )
       .all()
       .map((r) => r.name)

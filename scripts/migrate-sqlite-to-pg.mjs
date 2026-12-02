@@ -77,6 +77,8 @@ export const LEGACY_SKIP_TABLES = new Set([
   'account_runtime_states_legacy',
   'panel_users_legacy',
   'schema_migrations',
+  // cus: geo-guard check history (SQLite 900) has no PG table; it is not carried over.
+  'proxy_geo_checks',
 ])
 export const DB_CREATED_AT_SETTING_KEY = 'usage_logs_db_created_at'
 
