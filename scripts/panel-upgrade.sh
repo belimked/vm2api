@@ -177,6 +177,15 @@ EOF
   fi
 fi
 
+# Protect existing SQLite deployments when upgrading to PG-capable releases:
+# do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
+if [ -f data/kin.db ]; then
+  touch .env
+  if ! grep -qE '^(VM2API_DB_DRIVER|DATABASE_URL|VM2API_DATABASE_URL)=' .env; then
+    printf '\nVM2API_DB_DRIVER=sqlite\n' >> .env
+  fi
+fi
+
 compose up -d --no-deps --force-recreate vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
 if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
@@ -198,6 +207,12 @@ while [ "$attempt" -lt 45 ]; do
       echo "Slot refresh helper is not present in the control plane; retry after the next image update" >&2
     elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fleet-services.mjs; then
       echo "Slot payload/service refresh failed; inspect the per-slot report" >&2
+      exit 1
+    fi
+    if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      echo "VM maintenance helper is not present in the control plane; retry after the next image update" >&2
+    elif ! docker exec "$CONTAINER" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+      echo "VM maintenance/disk remediation failed; inspect the per-VM report" >&2
       exit 1
     fi
     echo "Control plane restarted and verified at $TAG"

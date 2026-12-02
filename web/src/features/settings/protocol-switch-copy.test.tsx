@@ -9,8 +9,10 @@ const render = (compat: Record<string, unknown>) =>
       <ProtocolPane
         compat={compat}
         inference={{}}
+        oauth={{}}
         onCompatChange={() => {}}
         onInferenceChange={() => {}}
+        onOauthChange={() => {}}
       />
     </QueryClientProvider>
   )
@@ -36,5 +38,42 @@ describe('blocked client wording', () => {
     expect(render({ blocked_clients: { openclaw: true } })).toContain(
       '这发生在第三方 system 搬移之前'
     )
+  })
+})
+
+describe('strict official CC verification scope wording', () => {
+  it('explains that multi-signal verification applies to official traffic/passthrough as well as claude_code_only', () => {
+    const off = render({ claude_code_only: false })
+    expect(off).toContain('官方流量判定与官方透传始终执行严格校验')
+    expect(off).toContain('非零 64-hex device_id + UUIDv4 session_id')
+    expect(off).toContain('拒绝 cch=00000')
+    expect(off).toContain('区分大小写官方 PascalCase / mcp__')
+    expect(off).toContain('排除第三方仿冒/克隆')
+    expect(off).not.toContain('opacity-55')
+
+    const on = render({ claude_code_only: true })
+    expect(on).toContain(
+      '官方流量判定、官方透传与「仅允许 Claude Code」共用同一套严格校验'
+    )
+  })
+})
+
+describe('tool call history settings section', () => {
+  it('renders switch and 16/32/64/128 MiB options with 32 MiB default', () => {
+    const off = render({})
+    expect(off).toContain('工具调用历史')
+    expect(off).toContain('保护被裁剪的工具调用历史')
+    expect(off).toContain('历史缓存上限')
+    expect(off).toContain('默认 32 MiB')
+    for (const label of ['16 MiB', '32 MiB', '64 MiB', '128 MiB']) {
+      expect(off).toContain(label)
+    }
+
+    const on = render({
+      preserve_pruned_tool_results: true,
+      tool_result_prune_cache_mib: 128,
+    })
+    expect(on).toContain('已开 · 128 MiB')
+    expect(on).toContain('精确还原被 middle-pruned 裁剪的旧工具结果原文')
   })
 })

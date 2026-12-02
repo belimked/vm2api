@@ -9,7 +9,7 @@ import { createRespond } from '../../src/lib/http/respond.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 
 const USAGE = {
   input_tokens: 300,
@@ -22,7 +22,6 @@ const IMAGE = { created: 1700000000, output_format: 'png', data: [{ b64_json: 'a
 let root
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-image-model-'))
@@ -78,6 +77,7 @@ async function serve(upstream) {
     stats: { errors: 0, requests: 0, by_route: {} },
     groupsRepo: { rateMultiplier: () => 1 },
     routingConfig: {},
+    schedulerRuntime: createMockSchedulerRuntime({ projectRoot: root }),
     codexOps: {
       fetchImpl: async (url, init) => {
         const body = JSON.parse(init.body)

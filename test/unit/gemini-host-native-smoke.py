@@ -348,6 +348,8 @@ try:
     fake_host = host_mod.Host.__new__(host_mod.Host)
     fake_host.lock = threading.Lock()
     fake_host.native_sessions = {}
+    fake_host.runtime_policy = {"accounts_per_daemon": 1}
+    fake_host.payload_mode = "legacy_release"
 
     class FakeDiag:
         def poll(self, *, final=False):
@@ -405,10 +407,75 @@ finally:
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
+assert (
+    native._map_worker_error(
+        502,
+        {"code": "upstream_http", "upstream_status": 403, "upstream_reason": "UNSUPPORTED_REGION"},
+    ).code
+    == "gemini_location_unsupported"
+)
+assert (
+    native._map_worker_error(
+        502,
+        {"code": "upstream_http", "upstream_status": 403, "upstream_reason": "TOS_VIOLATION"},
+    ).code
+    == "gemini_account_ineligible"
+)
+assert (
+    native._payload_upstream_reason(
+        {"message": "403 UNSUPPORTED_REGION and TOS_VIOLATION"},
+    )
+    == "TOS_VIOLATION"
+)
+# Regression: 403 ToS violation carrying a Google appeal URL (forms.gle) must NOT be misclassified
+# as validation_required, and must preserve both the real error text and safe appeal URL.
+tos_with_appeal = native._map_worker_error(
+    403,
+    {
+        "error": {
+            "code": "gemini_account_verification_required",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "upstream_status": 403,
+            "validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9",
+        }
+    },
+)
+assert tos_with_appeal.code == "gemini_account_ineligible", tos_with_appeal.code
+assert tos_with_appeal.upstream_reason == "TOS_VIOLATION", tos_with_appeal.upstream_reason
+assert tos_with_appeal.validation_url == "https://forms.gle/hGzM9MEUv2azZsrb9", tos_with_appeal.validation_url
+assert "Terms of Service" in (tos_with_appeal.message or "")
+assert native._safe_google_action_url("https://evil.example/phish") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9?x=1") is None
+assert native._safe_google_action_url("https://forms.gle/hGzM9MEUv2azZsrb9#frag") is None
+
+import gemini_host_account as account_mod
+acct_tos = account_mod.classify_http_error(
+    403,
+    {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.",
+            "details": [
+                {
+                    "reason": "TOS_VIOLATION",
+                    "metadata": {"validation_url": "https://forms.gle/hGzM9MEUv2azZsrb9"},
+                }
+            ],
+        }
+    },
+)
+assert acct_tos["error_code"] == "gemini_account_ineligible", acct_tos
+assert acct_tos.get("upstream_reason") == "TOS_VIOLATION", acct_tos
+assert acct_tos.get("appeal_url") == "https://forms.gle/hGzM9MEUv2azZsrb9", acct_tos
+assert "validation_url" not in acct_tos, acct_tos
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 401}).code == "gemini_oauth_required"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 404}).code == "gemini_model_unavailable"
 assert native._map_worker_error(504, {"code": "first_byte_timeout"}).code == "gemini_inference_timeout"
 assert native._map_worker_error(503, {"code": "queue_full"}).code == "gemini_operation_busy"
+assert native._map_worker_error(503, {"code": "account_circuit_open"}).code == "gemini_native_worker_unavailable"
+assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).code == "gemini_session_conflict"
+assert native._map_worker_error(409, {"code": "tool_continuation_aborted"}).status == 409
 
 # Pool-mode readiness accepts ready=True + pool.enabled=True + pool.ready=True with native_pid=None
 assert native._worker_ready({"ready": True, "native_pid": 12}) is True
@@ -431,6 +498,12 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
     mp_host.terminals = {}
     mp_host.runs = {}
     mp_host.native_sessions = {}
+    mp_host.daemon_shards = {}
+    mp_host._shard_locks = {}
+    mp_host._shard_faults = {}
+    mp_host._account_shard_map = {}
+    mp_host._runtime_proxies = {}
+    mp_host.runtime_policy = {"accounts_per_daemon": 1}
     mp_host._session_locks = {}
     mp_host.active_infers = {}
     mp_host.last_inference = {}
@@ -518,8 +591,390 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         assert mp_host.active_infers[mp_env_id]["req-slot-3"]["cancel_event"].is_set() is True
         assert mp_host.active_infers[mp_env_id]["req-slot-0"]["cancel_event"].is_set() is False
         assert mp_host.cancel_infer(mp_env_id, "req-missing") is False
+
+        # _extract_native_turn_body defense-in-depth minimal CRAGGemini whitelist checks
+        cleaned = host_mod.Host._extract_native_turn_body(
+            "gemini-test",
+            {
+                "model": "ignored-model",
+                "stream": True,
+                "system_instruction": {"parts": [{"text": "sys"}]},
+                "conversationId": "conv_py_1",
+                "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+                "cachedContent": "cachedContents/x",
+                "generationConfig": {
+                    "temperature": 0.5,
+                    "maxOutputTokens": 512,
+                    "thinkingConfig": {"thinkingBudget": 1024},
+                    "imageConfig": {"aspectRatio": "99:99", "imageSize": "8K"},
+                },
+                "tools": [
+                    {"functionDeclarations": [{"name": "get_weather"}]},
+                    {"googleSearch": {}},
+                    {"codeExecution": {}},
+                ],
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"text": "hi"},
+                            {"fileData": {"mimeType": "application/pdf", "fileUri": "https://example.test/a.pdf"}},
+                        ],
+                    },
+                    {
+                        "role": "model",
+                        "parts": [
+                            {"thought": True, "text": "hidden"},
+                            {"text": "ok", "thoughtSignature": "skip_thought_signature_validator"},
+                        ],
+                    },
+                ],
+            },
+        )
+        assert cleaned is not None
+        assert set(cleaned.keys()) == {
+            "model",
+            "contents",
+            "systemInstruction",
+            "tools",
+            "generationConfig",
+            "conversation_id",
+        }, cleaned.keys()
+        assert cleaned["model"] == "gemini-test"
+        assert cleaned["conversation_id"] == "conv_py_1"
+        assert cleaned["generationConfig"] == {"thinkingConfig": {"thinkingBudget": 1024}}
+        assert cleaned["tools"] == [{"functionDeclarations": [{"name": "get_weather"}]}, {"googleSearch": {}}]
+        assert cleaned["contents"][0]["parts"][1] == {"text": "[Attached application/pdf: https://example.test/a.pdf]"}
+        assert cleaned["contents"][1]["parts"] == [{"text": "ok"}]
+
+        # Valid image generationConfig is preserved while non-image params are stripped
+        img_cleaned = host_mod.Host._extract_native_turn_body(
+            "gemini-test",
+            {
+                "contents": [{"role": "user", "parts": [{"text": "draw"}]}],
+                "generationConfig": {
+                    "temperature": 0.9,
+                    "responseModalities": ["TEXT", "IMAGE"],
+                    "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+                    "candidateCount": 2,
+                },
+            },
+        )
+        assert img_cleaned["generationConfig"] == {
+            "responseModalities": ["TEXT", "IMAGE"],
+            "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+            "candidateCount": 2,
+        }
     finally:
         host_mod.profile_secrets = orig_secrets
+
+# #1729: early worker exit before handshake must classify invalid config and fast-fail
+# instead of waiting until gemini_native_bridge_timeout.
+with tempfile.TemporaryDirectory(prefix="gemini-native-early-exit-") as early_dir:
+    ed = Path(early_dir)
+    (ed / "kernel.json").write_text('{"max_accounts": 1}', encoding="utf-8")
+    bad_cfg_bin = ed / "fake-craggemini-bad-cfg"
+    bad_cfg_bin.write_text(
+        "#!/bin/sh\n"
+        "echo 'craggemini: invalid configuration JSON or fields token=sk-secret-never-leak' >&2\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    bad_cfg_bin.chmod(0o755)
+    t_start = time.monotonic()
+    rc = native._launch_native(
+        ["/bin/true"],
+        worker_bin=str(bad_cfg_bin),
+        directory=str(ed),
+        startup_timeout=5,
+    )
+    assert rc == 1, rc
+    assert time.monotonic() - t_start < 2.0
+    raw_exit = (ed / native.LAUNCHER_EXIT_FILE).read_text(encoding="ascii")
+    assert raw_exit == "craggemini 1 invalid_config\n", raw_exit
+    assert "sk-secret-never-leak" not in raw_exit
+    uid = os.getuid()
+    assert native.read_launcher_exit(ed, uid) == ("craggemini", 1)
+    assert native.read_launcher_exit_detail(ed, uid) == ("craggemini", 1, "invalid_config")
+
+    # open_worker_stream fast-fails with gemini_native_config_invalid (not bridge timeout).
+    t_stream = time.monotonic()
+    try:
+        native.open_worker_stream(
+            str(ed / "kernel.sock"),
+            "t" * 32,
+            "gemini-2.5-pro",
+            "req-early-cfg",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            startup_timeout=10,
+            is_alive=lambda: False,
+            exit_reader=lambda: native.read_launcher_exit_detail(ed, uid),
+        )
+    except native.NativeFailure as err:
+        assert err.code == "gemini_native_config_invalid", err.code
+        assert err.status == 503, err.status
+        assert time.monotonic() - t_stream < 1.0
+    else:
+        raise AssertionError("open_worker_stream should fast-fail on invalid_config")
+
+    # run_request (NativeInvocation path) also fast-fails on launcher-exit before timeout.
+    t_req = time.monotonic()
+    try:
+        native.run_request(
+            {
+                "socket": str(ed / "kernel.sock"),
+                "token": "t" * 32,
+                "model": "gemini-2.5-pro",
+                "request_id": "req-early-inv",
+                "prompt": "hi",
+                "startup_timeout": 10,
+                "launcher_uid": uid,
+            }
+        )
+    except native.NativeFailure as err:
+        assert err.code == "gemini_native_config_invalid", err.code
+        assert time.monotonic() - t_req < 1.0
+    else:
+        raise AssertionError("run_request should fast-fail on invalid_config")
+
+    # Unclassified stderr exit records no arbitrary text and fast-fails as worker_unavailable.
+    (ed / native.LAUNCHER_EXIT_FILE).unlink()
+    crash_bin = ed / "fake-craggemini-crash"
+    crash_bin.write_text(
+        "#!/bin/sh\n"
+        "echo 'panic: unexpected internal failure secret=top-secret' >&2\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    crash_bin.chmod(0o755)
+    rc2 = native._launch_native(
+        ["/bin/true"],
+        worker_bin=str(crash_bin),
+        directory=str(ed),
+        startup_timeout=5,
+    )
+    assert rc2 == 1, rc2
+    raw_exit2 = (ed / native.LAUNCHER_EXIT_FILE).read_text(encoding="ascii")
+    assert raw_exit2 == "craggemini 2\n", raw_exit2
+    assert "top-secret" not in raw_exit2
+    assert native.read_launcher_exit_detail(ed, uid) == ("craggemini", 2, None)
+
+    t_dead = time.monotonic()
+    try:
+        native.open_worker_stream(
+            str(ed / "kernel.sock"),
+            "t" * 32,
+            "gemini-2.5-pro",
+            "req-early-dead",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            startup_timeout=10,
+            is_alive=lambda: False,
+            exit_reader=lambda: None,
+        )
+    except native.NativeFailure as err:
+        assert err.code == "gemini_native_worker_unavailable", err.code
+        assert time.monotonic() - t_dead < 1.0
+    else:
+        raise AssertionError("open_worker_stream should fast-fail when worker is dead")
+
+# Regression: NativeAgy.read_exit_detail()/early_exit_code() must honor injected native_exit_reader
+# without invoking native_module() (which checks root ownership on non-root checkouts), and
+# CragDaemonShard.close() must still remove directories if read_exit_detail() raises.
+with tempfile.TemporaryDirectory(prefix="gemini-native-reader-inject-") as inj_tmp:
+    inj_dir = Path(inj_tmp)
+    orig_native_module = host_mod.native_module
+    host_mod.native_module = lambda: (_ for _ in ()).throw(
+        host_mod.Failure(500, "unexpected_native_module_call")
+    )
+    try:
+        run_2 = host_mod.NativeAgy.__new__(host_mod.NativeAgy)
+        run_2.native_dir = inj_dir
+        run_2.uid = os.getuid()
+        run_2.native_exit_reader = lambda _d, _u: ("craggemini", 1)
+        assert run_2.read_exit_detail() == ("craggemini", 1, None)
+        assert run_2.early_exit_code() == "gemini_native_worker_unavailable"
+
+        run_3 = host_mod.NativeAgy.__new__(host_mod.NativeAgy)
+        run_3.native_dir = inj_dir
+        run_3.uid = os.getuid()
+        run_3.native_exit_reader = lambda _d, _u: ("craggemini", 1, "invalid_config")
+        assert run_3.read_exit_detail() == ("craggemini", 1, "invalid_config")
+        assert run_3.early_exit_code() == "gemini_native_config_invalid"
+
+        run_other = host_mod.NativeAgy.__new__(host_mod.NativeAgy)
+        run_other.native_dir = inj_dir
+        run_other.uid = os.getuid()
+        run_other.native_exit_reader = lambda _d, _u: ("craggemini", 1, "bind_failed")
+        assert run_other.early_exit_code() == "gemini_native_worker_unavailable"
+
+        run_none = host_mod.NativeAgy.__new__(host_mod.NativeAgy)
+        run_none.native_dir = inj_dir
+        run_none.uid = os.getuid()
+        run_none.native_exit_reader = lambda _d, _u: None
+        assert run_none.read_exit_detail() is None
+        assert run_none.early_exit_code() == "gemini_native_worker_unavailable"
+    finally:
+        host_mod.native_module = orig_native_module
+
+    shard = host_mod.CragDaemonShard.__new__(host_mod.CragDaemonShard)
+    shard._lock = threading.RLock()
+    shard.shard_id = "shard-close-test"
+    shard.directory = inj_dir / "shard-dir"
+    shard.native_dir = inj_dir / "shard-native"
+    shard.directory.mkdir()
+    shard.native_dir.mkdir()
+    shard._owns_native_dir = True
+
+    class _DoneProc:
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    shard.process = _DoneProc()
+    shard.read_exit_detail = lambda: (_ for _ in ()).throw(RuntimeError("diag boom"))
+    try:
+        shard.close()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected RuntimeError from shard.read_exit_detail()")
+    assert not shard.native_dir.exists()
+    assert not shard.directory.exists()
+
+# Step 2: 1:1 CRAGGemini error extraction & mapping alignment with src/lib/gemini/direct-client.mjs
+ext_top = native.extractCragErrorFields(
+    {
+        "code": "prompt_part_too_long",
+        "error": "text part exceeds 192000 UTF-8 bytes",
+        "retryable": False,
+        "failoverable": False,
+    }
+)
+assert ext_top["code"] == "prompt_part_too_long"
+assert ext_top["retryable"] is False
+assert ext_top["failoverable"] is False
+
+ext_nested = native.extractCragErrorFields(
+    {
+        "error": {
+            "code": "acp_models_uninitialized",
+            "message": "availableModels empty",
+            "details": {"retryable": True, "failoverable": True},
+        },
+        "retryable": "not-a-bool",
+    }
+)
+assert ext_nested["code"] == "acp_models_uninitialized"
+assert ext_nested["retryable"] is True
+assert ext_nested["failoverable"] is True
+
+for bad_req_code in (
+    "unsupported_field",
+    "invalid_messages",
+    "invalid_media",
+    "unsupported_media_type",
+    "prompt_part_too_long",
+    "invalid_system_prompt",
+    "invalid_rules_config",
+    "invalid_model",
+    "model_not_compatible",
+):
+    mapped_400 = native.mapCragWorkerError(400, {"code": bad_req_code, "error": f"bad: {bad_req_code}"})
+    assert (mapped_400.status, mapped_400.code) == (400, "gemini_invalid_request"), (
+        bad_req_code,
+        mapped_400.status,
+        mapped_400.code,
+    )
+    assert mapped_400.worker_code == bad_req_code
+    assert mapped_400.retryable is False
+    assert mapped_400.failoverable is False
+
+mapped_413 = native.mapCragWorkerError(413, {"code": "request_size", "error": "payload too large"})
+assert (mapped_413.status, mapped_413.code, mapped_413.retryable, mapped_413.failoverable) == (
+    413,
+    "gemini_invalid_request",
+    False,
+    False,
+)
+
+# Blast door: any unregistered HTTP 400 / 413 / 422 code maps to non-retryable gemini_invalid_request
+# (never 502/400 gemini_inference_failed).
+for st, payload_in, exp_st in (
+    (400, {"code": "future_unregistered_400", "error": "bad input"}, 400),
+    (422, {"code": "unprocessable_payload", "error": "schema mismatch"}, 400),
+    (413, {"code": "future_oversized_input", "error": "too big"}, 413),
+    (502, {"code": "upstream_http", "upstream_status": 400, "error": "invalid argument"}, 400),
+):
+    mapped_catchall = native.mapCragWorkerError(st, payload_in)
+    assert (mapped_catchall.status, mapped_catchall.code) == (exp_st, "gemini_invalid_request"), (
+        st,
+        mapped_catchall.status,
+        mapped_catchall.code,
+    )
+    assert mapped_catchall.retryable is False
+    assert mapped_catchall.failoverable is False
+
+# Explicit boolean flags on invalid_thinking_signature (400) are preserved for cross-account fallback.
+mapped_sig = native.mapCragWorkerError(
+    400,
+    {"code": "invalid_thinking_signature", "error": "signature mismatch", "retryable": True, "failoverable": True},
+)
+assert (mapped_sig.status, mapped_sig.code, mapped_sig.retryable, mapped_sig.failoverable) == (
+    400,
+    "gemini_invalid_request",
+    True,
+    True,
+)
+
+# partial_output_nonretryable is NOT a session conflict; maps to non-retryable 502 invalid_output.
+assert "partial_output_nonretryable" not in native._SESSION_CONFLICT_WORKER_CODES
+mapped_partial = native.mapCragWorkerError(
+    409,
+    {"code": "partial_output_nonretryable", "error": "stream died mid-turn", "retryable": True, "failoverable": True},
+)
+assert (
+    mapped_partial.status,
+    mapped_partial.code,
+    mapped_partial.worker_code,
+    mapped_partial.retryable,
+    mapped_partial.failoverable,
+) == (502, "gemini_inference_invalid_output", "partial_output_nonretryable", False, False)
+
+# acp_models_uninitialized -> 502 retryable=True, failoverable=True
+mapped_uninit = native.mapCragWorkerError(
+    502, {"code": "acp_models_uninitialized", "error": "availableModels empty"}
+)
+assert (
+    mapped_uninit.status,
+    mapped_uninit.code,
+    mapped_uninit.worker_code,
+    mapped_uninit.retryable,
+    mapped_uninit.failoverable,
+) == (502, "gemini_inference_invalid_output", "acp_models_uninitialized", True, True)
+
+# acp_builtin_tool_denied -> 502 retryable=True, failoverable=False
+mapped_denied = native.mapCragWorkerError(
+    502, {"code": "acp_builtin_tool_denied", "error": "built-in tool blocked"}
+)
+assert (
+    mapped_denied.status,
+    mapped_denied.code,
+    mapped_denied.worker_code,
+    mapped_denied.retryable,
+    mapped_denied.failoverable,
+) == (502, "gemini_inference_invalid_output", "acp_builtin_tool_denied", True, False)
+
+# conversation_not_found / resume_not_found / mcp_slot_not_found -> 404 gemini_invalid_request non-retryable
+for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_found"):
+    mapped_nf = native.mapCragWorkerError(404, {"code": nf_code, "error": nf_code})
+    assert (mapped_nf.status, mapped_nf.code, mapped_nf.retryable, mapped_nf.failoverable) == (
+        404,
+        "gemini_invalid_request",
+        False,
+        False,
+    )
 
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"

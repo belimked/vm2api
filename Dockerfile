@@ -1,6 +1,8 @@
-# Control plane. Only source is in git: the console and kin-api-kernel build here; the
-# slot payloads and Go helpers come from the release pinned in deploy/payload.json.
+# Control plane. Only source is in git: the console, kin-api-kernel, kin-redact,
+# and kin-scheduler build here; the slot payloads come from deploy/payload.json.
 # Fork: kin-worker is built from worker/ (OAuth refresh error passthrough) and overrides the pinned one.
+# Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
+ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
 ARG NPM_REGISTRY=https://registry.npmmirror.com
@@ -27,11 +29,18 @@ COPY redact/ ./redact/
 RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
   && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
+FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
+WORKDIR /src/scheduler
+COPY scheduler/ ./
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+  && mkdir -p /out \
+  && cp target/release/kin-scheduler /out/kin-scheduler
+
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 FROM node:22-bookworm-slim
 ARG NPM_REGISTRY=https://registry.npmmirror.com
@@ -39,7 +48,7 @@ ARG APT_MIRROR=mirrors.aliyun.com
 RUN sed -i "s|deb.debian.org|$APT_MIRROR|g; s|security.debian.org|$APT_MIRROR|g" \
       /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true; \
     apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -54,6 +63,7 @@ COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
+COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
@@ -74,6 +84,7 @@ ENV NODE_ENV=production \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
-    KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact
+    KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

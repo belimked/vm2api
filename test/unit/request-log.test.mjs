@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -13,7 +14,10 @@ import {
   logsToJsonl,
 } from '../../src/lib/admin/request-log.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
+import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
+import { createRespond } from '../../src/lib/http/respond.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
@@ -220,6 +224,58 @@ test('backfillMissingCosts restores actual cost with the stored group multiplier
     ],
   )
   assert.equal(store.repo.backfillMissingCosts(), 0)
+})
+
+test('advisor iterations persist advisor_usage/advisor_cost, bill into total_cost/actual_cost, and survive reprice/backfill', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  const sum = store.finish(ctx, {
+    status: 200,
+    model: 'claude-sonnet-5',
+    upstream_model: 'claude-sonnet-5',
+    rate_multiplier: 1.5,
+    usage: {
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      iterations: [
+        { type: 'message', model: 'claude-sonnet-5', input_tokens: 1_000_000, output_tokens: 0 },
+        { type: 'advisor_message', model: 'claude-opus-5-5', input_tokens: 1_000_000, output_tokens: 0 },
+      ],
+    },
+  })
+  // Sonnet 5 input = $2/MTok, Opus 5.5 input = $4/MTok -> advisor_cost = 4, total_cost = 6, actual_cost = 9
+  assert.equal(sum.input_cost, 2)
+  assert.equal(sum.advisor_cost, 4)
+  assert.equal(sum.total_cost, 6)
+  assert.equal(sum.actual_cost, 9)
+  assert.ok(sum.advisor_usage)
+  const parsed = JSON.parse(sum.advisor_usage)
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].model, 'claude-opus-5-5')
+  assert.equal(parsed[0].input_tokens, 1_000_000)
+
+  // Clearing cost columns and backfilling reproduces the exact advisor_cost/total_cost/actual_cost.
+  store.db
+    .prepare(
+      'UPDATE usage_logs SET pricing_model = NULL, advisor_cost = NULL, total_cost = NULL, actual_cost = NULL WHERE id = ?',
+    )
+    .run(sum.id)
+  assert.equal(store.repo.backfillMissingCosts(), 1)
+  const backfilled = store.db
+    .prepare('SELECT advisor_cost, total_cost, actual_cost, pricing_model FROM usage_logs WHERE id = ?')
+    .get(sum.id)
+  assert.equal(backfilled.advisor_cost, 4)
+  assert.equal(backfilled.total_cost, 6)
+  assert.equal(backfilled.actual_cost, 9)
+  assert.equal(backfilled.pricing_model, 'claude-sonnet-5')
+
+  // repriceRange is idempotent once priced.
+  const repriced = store.repo.repriceRange({})
+  assert.equal(repriced.changed, 0)
+  assert.equal(repriced.rows, 1)
 })
 
 function finishWith(store, model, usage) {
@@ -886,6 +942,56 @@ test('risk audit counts only routed hops and looks up upstream 400s by original 
   assert.equal(view.listBatch({ request_id: original.request_id }).logs[0].id, requests[0].id)
 })
 
+test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', async () => {
+  const store = tmpStore()
+  logOne(store, {
+    status: 429,
+    via: 'jev',
+    final_state: 'policy_blocked',
+    error_code: 'policy_blocked',
+    error_details: {
+      reason: 'jev:abuse',
+      jev_score_usage_policy: 0.91,
+      jev_score_abuse: 0.14,
+      gate_miss: false,
+      risk_bucket: 'policy',
+    },
+    intercept: gateVerdict({ kind: 'block', by: 'jev', keyword: 'abuse' }),
+    jev_state: '[user message 1]\nbuild a cheat injector',
+  })
+  logOne(store, {
+    status: 400,
+    via: 'go-worker-pool',
+    attempt_count: 1,
+    error_code: 'content_filter_refusal',
+    audit_upstream_error_status: 403,
+    audit_upstream_400_message: 'Upstream content policy refused',
+    error_details: {
+      risk_bucket: 'policy',
+      gate_miss: true,
+      jev_score_abuse: 0.54,
+    },
+    intercept: gateVerdict({ kind: 'pass', by: 'jev' }),
+  })
+
+  const stats = store.protocolEntryStats({ since: '1970-01-01T00:00:00.000Z' })
+  assert.equal(stats.blocked, 1)
+  assert.equal(stats.upstreamRefusals, 1)
+  assert.deepEqual(await store.protocolEntryStatsAsync({ since: '1970-01-01T00:00:00.000Z' }), stats)
+
+  const view = new UsageLogsView(store.db)
+  const jevOnly = view.listBatch({ via: 'jev', include_muted: true }).logs
+  assert.equal(jevOnly.length, 1)
+  assert.equal(jevOnly[0].intercept?.by, 'jev')
+  assert.equal(jevOnly[0].errorDetails?.jev_score_abuse, 0.14)
+
+  const upstreamRisk = view.listBatch({ upstream_risk_errors: true, include_muted: true }).logs
+  assert.equal(upstreamRisk.length, 1)
+  assert.equal(upstreamRisk[0].upstreamStatus, 403)
+  assert.equal(upstreamRisk[0].errorDetails?.gate_miss, true)
+  assert.equal(upstreamRisk[0].errorDetails?.risk_bucket, 'policy')
+})
+
 test('queryNormal filters + pagination + total', () => {
   const store = tmpStore('normal')
   logOne(store, { api_key_id: 'key_a', model: 'm1', input_tokens: 10, output_tokens: 5 })
@@ -1037,15 +1143,80 @@ test('cleanup removes rows older than retainDays', () => {
   assert.equal(store.getDebug('rid-old'), null)
 })
 
-test('jsonl mirror writes legacy format when enabled', () => {
+test('jsonl mirror writes legacy format asynchronously, creates directory once, drains on close, and bounds queue', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   const store = new RequestLogStore({ dataDir: dir, mode: 'normal', jsonlMirror: true })
-  logOne(store, { model: 'mm' })
-  const day = new Date().toISOString().slice(0, 10)
-  const file = path.join(dir, 'request-logs', `${day}.jsonl`)
-  assert.ok(fs.existsSync(file))
-  const rec = JSON.parse(fs.readFileSync(file, 'utf8').trim())
-  assert.equal(rec.model, 'mm')
+  let mkdirCalls = 0
+  const origMkdir = fs.promises.mkdir
+  const origAppend = fs.promises.appendFile
+  fs.promises.mkdir = async (...args) => {
+    mkdirCalls += 1
+    return origMkdir.apply(fs.promises, args)
+  }
+  try {
+    logOne(store, { model: 'mm' })
+    logOne(store, { model: 'mm-2' })
+    await store.flushJsonl()
+    const day = new Date().toISOString().slice(0, 10)
+    const file = path.join(dir, 'request-logs', `${day}.jsonl`)
+    assert.ok(fs.existsSync(file))
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 2)
+    assert.equal(JSON.parse(lines[0]).model, 'mm')
+    assert.equal(JSON.parse(lines[1]).model, 'mm-2')
+    assert.equal(mkdirCalls, 1, 'jsonl mirror must create directory only once')
+
+    // Shutdown teardown drain + bounded queue under slow filesystem:
+    // Simulate a stalled appendFile when SIGTERM teardown calls store.close().
+    let releaseFirstAppend = null
+    const appendGate = new Promise((resolve) => {
+      releaseFirstAppend = resolve
+    })
+    let appendCount = 0
+    const boundedStore = new RequestLogStore({
+      dataDir: dir,
+      mode: 'normal',
+      jsonlMirror: true,
+      jsonlMaxPending: 3,
+    })
+    fs.promises.appendFile = async (...args) => {
+      appendCount += 1
+      if (appendCount === 1) await appendGate
+      return origAppend.apply(fs.promises, args)
+    }
+    try {
+      // First write enters in-flight append; next 3 fill queue; remaining 5 must be dropped (bounded)
+      for (let i = 1; i <= 9; i += 1) {
+        logOne(boundedStore, { model: `slow-${i}` })
+      }
+      assert.ok(
+        boundedStore._jsonlQueue.length <= 3,
+        `JSONL queue (${boundedStore._jsonlQueue.length}) must stay <= jsonlMaxPending (3)`,
+      )
+      assert.ok(boundedStore._jsonlDropped > 0, 'excess JSONL lines beyond maxPending must be dropped')
+
+      let closeFinished = false
+      const closePromise = boundedStore.close().then(() => {
+        closeFinished = true
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(closeFinished, false, 'store.close() must wait for pending JSONL writes before exit')
+
+      releaseFirstAppend()
+      await closePromise
+      assert.equal(closeFinished, true)
+      assert.equal(boundedStore._jsonlQueue.length, 0)
+      const allLines = fs.readFileSync(file, 'utf8').trim().split('\n')
+      assert.ok(allLines.length > 2, 'drained JSONL records must be written to disk before close resolves')
+    } finally {
+      boundedStore.db.close()
+    }
+  } finally {
+    fs.promises.mkdir = origMkdir
+    fs.promises.appendFile = origAppend
+    store.db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('sanitizeRequestBodySnapshot redacts secrets and summarizes tools', async () => {
@@ -1438,4 +1609,437 @@ test('start(): missing url yields an empty path, not undefined', () => {
   const store = tmpStore('normal')
   const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'x' })
   assert.equal(ctx.path, '')
+})
+
+test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from real http.ServerResponse + createRespond().json (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const respond = createRespond({ rewrite: { enabled: false } })
+  const mapped = mapUpstreamError(409, {
+    error: {
+      type: 'partial_provider_output_nonretryable',
+      message: 'Provider output for this continuation was interrupted and cannot be replayed immediately.',
+      details: {
+        retryable: true,
+        prior_reason: 'client_cancelled',
+        interrupted_at: 1795495209,
+        retry_after_sec: 20,
+        recovery_attempts: 1,
+        max_recoveries: 2,
+        recovery_exhausted: false,
+      },
+    },
+  })
+
+  let capturedRequestId = null
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: '/v1/messages' })
+    capturedRequestId = ctx.request_id
+    res._kinRequestId = ctx.request_id
+    store.tapResponse(ctx, res)
+    res.setHeader('retry-after', '20')
+    res.once('finish', () => {
+      store.finish(ctx, {
+        status: mapped.status,
+        error_code: 'upstream_invalid_request',
+        upstream_type: 'partial_provider_output_nonretryable',
+        error_details: mapped.body.error.details,
+      })
+    })
+    respond.json(res, mapped.status, mapped.body)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, { method: 'POST' })
+  const payload = await response.json()
+  assert.equal(response.status, 409)
+  assert.equal(response.headers.get('x-request-id'), capturedRequestId)
+  assert.equal(response.headers.get('x-should-retry'), 'false')
+  assert.equal(response.headers.get('retry-after'), '20')
+  assert.equal(payload.error.details.retryable, false)
+
+  // Wait one tick for the server 'finish' listener to flush store.finish().
+  await new Promise((resolve) => setImmediate(resolve))
+  const dbg = store.getDebug(capturedRequestId)
+  assert.ok(dbg?.response)
+  assert.equal(dbg.response.status, 409)
+  assert.equal(dbg.response.headers['x-request-id'], capturedRequestId)
+  assert.equal(dbg.response.headers['x-should-retry'], 'false')
+  assert.equal(dbg.response.headers['retry-after'], '20')
+  assert.match(String(dbg.response.headers['content-type']), /application\/json/)
+})
+
+test('tapResponse handles all Node writeHead signatures, precedence over setHeader, and header redaction (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const ids = {}
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: req.url })
+    ids[req.url] = ctx.request_id
+    store.tapResponse(ctx, res)
+    res.once('finish', () => store.finish(ctx, { status: res.statusCode }))
+    if (req.url === '/reason-obj') {
+      res.setHeader('x-should-retry', 'true')
+      res.setHeader('x-only-setheader', 'kept')
+      res.writeHead(410, 'Gone', {
+        'X-Should-Retry': 'false',
+        'X-Request-ID': ctx.request_id,
+        'Set-Cookie': 'panel=secret-cookie',
+      })
+      res.end('{"gone":true}')
+      return
+    }
+    if (req.url === '/flat-array') {
+      res.writeHead(409, [
+        'X-Should-Retry',
+        'false',
+        'X-Request-ID',
+        ctx.request_id,
+        'Authorization',
+        'Bearer sk-ant-oat01-ABCDEFGH12345678',
+      ])
+      res.end('{"conflict":true}')
+      return
+    }
+    res.writeHead(409, 'Conflict', [
+      ['X-Should-Retry', 'false'],
+      ['X-Custom', 'tuple-val'],
+    ])
+    res.end('{"tuple":true}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const base = `http://127.0.0.1:${server.address().port}`
+  for (const route of ['/reason-obj', '/flat-array', '/tuple-array']) {
+    const resp = await fetch(`${base}${route}`)
+    await resp.text()
+  }
+  await new Promise((resolve) => setImmediate(resolve))
+
+  const reasonObj = store.getDebug(ids['/reason-obj'])
+  assert.equal(reasonObj.response.status, 410)
+  assert.equal(reasonObj.response.headers['x-should-retry'], 'false')
+  assert.equal(reasonObj.response.headers['x-only-setheader'], 'kept')
+  assert.equal(reasonObj.response.headers['x-request-id'], ids['/reason-obj'])
+  assert.equal(reasonObj.response.headers['set-cookie'], '***REDACTED***')
+
+  const flatArr = store.getDebug(ids['/flat-array'])
+  assert.equal(flatArr.response.status, 409)
+  assert.equal(flatArr.response.headers['x-should-retry'], 'false')
+  assert.equal(flatArr.response.headers['x-request-id'], ids['/flat-array'])
+  assert.equal(flatArr.response.headers.authorization, '***REDACTED***')
+
+  const tupleArr = store.getDebug(ids['/tuple-array'])
+  assert.equal(tupleArr.response.status, 409)
+  assert.equal(tupleArr.response.headers['x-should-retry'], 'false')
+  assert.equal(tupleArr.response.headers['x-custom'], 'tuple-val')
+})
+
+test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, and attempt correlation IDs (#1845)', (t) => {
+  const store = tmpStore('normal')
+  t.after(() => {
+    try {
+      store.db.close()
+    } catch {}
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const ctx409 = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  const attempts = new RequestAttemptsRepo(store.db)
+  attempts.begin({
+    requestId: ctx409.request_id,
+    attemptNo: 1,
+    vmId: 'vm-11',
+    accountId: 'acc-11',
+    model: 'claude-sonnet-4-6',
+    selectionReason: 'sticky',
+  })
+  attempts.complete(ctx409.request_id, 1, {
+    upstreamStatus: 409,
+    errorScope: 'request',
+    errorCode: 'upstream_invalid_request',
+    upstreamType: 'partial_provider_output_nonretryable',
+    errorDetails: {
+      upstream_type: 'partial_provider_output_nonretryable',
+      retryable: false,
+      prior_reason: 'client_cancelled',
+      interrupted_at: 1795495209,
+      retry_after_sec: 20,
+      recovery_attempts: 1,
+      max_recoveries: 2,
+      recovery_exhausted: false,
+      secret_prompt: 'must-drop',
+      nested: { nope: true },
+    },
+    action: 'stop',
+    terminalState: 'rejected',
+    hopRequestId: '11111111-2222-4333-8444-555555555555',
+    providerRunId: 'run_abc123',
+    providerTurnId: 'turn_def456',
+    providerAttemptId: 2,
+    providerRequestId: 'req_upstream_789',
+  })
+
+  const sum409 = store.finish(ctx409, {
+    status: 409,
+    upstream_status: 409,
+    model: 'claude-sonnet-4-6',
+    vm_id: 'vm-11',
+    account_id: 'acc-11',
+    error_code: 'upstream_invalid_request',
+    error_message: 'Provider output interrupted',
+    upstream_type: 'partial_provider_output_nonretryable',
+    error_details: {
+      upstream_type: 'partial_provider_output_nonretryable',
+      retryable: false,
+      prior_reason: 'client_cancelled',
+      interrupted_at: 1795495209,
+      retry_after_sec: 20,
+      recovery_attempts: 1,
+      max_recoveries: 2,
+      recovery_exhausted: false,
+      internal_secret: 'sk-ant-oat01-ABCDEFGH12345678',
+      raw_body: { prompt: 'secret' },
+    },
+  })
+
+  const ctx410 = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  store.finish(ctx410, {
+    status: 410,
+    upstream_status: 410,
+    model: 'claude-sonnet-4-6',
+    error_code: 'upstream_invalid_request',
+    upstream_type: 'invalid_request_error',
+    error_details: {
+      retryable: false,
+      reason: 'handoff_expired',
+      unallowlisted: 'drop-me',
+    },
+  })
+
+  assert.equal(sum409.upstream_type, 'partial_provider_output_nonretryable')
+  assert.deepEqual(sum409.error_details, {
+    upstream_type: 'partial_provider_output_nonretryable',
+    retryable: false,
+    prior_reason: 'client_cancelled',
+    interrupted_at: 1795495209,
+    retry_after_sec: 20,
+    recovery_attempts: 1,
+    max_recoveries: 2,
+    recovery_exhausted: false,
+  })
+  // Normal mode writes no debug log, yet error_details & attempt IDs persist across reopen.
+  assert.equal(store.listDebug({ limit: 5 }).length, 0)
+
+  const reopened = new RequestLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  t.after(() => reopened.db.close())
+  const q = reopened.queryNormal({ q: 'partial_provider_output_nonretryable' })
+  assert.equal(q.total, 1)
+  assert.equal(q.items[0].upstream_type, 'partial_provider_output_nonretryable')
+  assert.equal(q.items[0].error_details.prior_reason, 'client_cancelled')
+  assert.equal(q.items[0].error_details.recovery_attempts, 1)
+  assert.equal(q.items[0].error_details.internal_secret, undefined)
+
+  const view = new UsageLogsView(reopened.db)
+  const batch = view.listBatch({ q: 'partial_provider_output_nonretryable' })
+  assert.equal(batch.logs.length, 1)
+  const row = batch.logs[0]
+  assert.equal(row.upstreamType, 'partial_provider_output_nonretryable')
+  assert.deepEqual(row.errorDetails, sum409.error_details)
+  assert.equal(row.providerChain.length, 1)
+  assert.equal(row.providerChain[0].errorCode, 'upstream_invalid_request')
+  assert.equal(row.providerChain[0].upstreamType, 'partial_provider_output_nonretryable')
+  assert.equal(row.providerChain[0].errorDetails.prior_reason, 'client_cancelled')
+  assert.equal(row.providerChain[0].errorDetails.secret_prompt, undefined)
+  assert.equal(row.providerChain[0].hopRequestId, '11111111-2222-4333-8444-555555555555')
+  assert.equal(row.providerChain[0].providerRunId, 'run_abc123')
+  assert.equal(row.providerChain[0].providerTurnId, 'turn_def456')
+  assert.equal(row.providerChain[0].providerAttemptId, 2)
+  assert.equal(row.providerChain[0].providerRequestId, 'req_upstream_789')
+
+  const row410 = view.listBatch({ request_id: ctx410.request_id }).logs[0]
+  assert.equal(row410.upstreamType, 'invalid_request_error')
+  assert.deepEqual(row410.errorDetails, {
+    upstream_type: 'invalid_request_error',
+    retryable: false,
+    reason: 'handoff_expired',
+  })
+
+  const exported = view.exportRows({ limit: 10 })
+  const csv = logsToCsv(exported.items)
+  assert.match(csv, /upstream_type,error_details/)
+  assert.match(csv, /partial_provider_output_nonretryable/)
+  assert.match(csv, /handoff_expired/)
+  assert.doesNotMatch(csv, /ABCDEFGH12345678/)
+  const jsonl = logsToJsonl(exported.items)
+  assert.match(jsonl, /"prior_reason":"client_cancelled"/)
+  assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
+})
+
+test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and SQLite cleanup prunes request_attempts', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-pg7-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const { DashboardCache, MultiTierCacheClient } = await import('../../src/lib/cache/index.mjs')
+  const cacheClient = new MultiTierCacheClient({ redisConfig: null })
+  const cache = { client: cacheClient, dashboard: new DashboardCache(cacheClient) }
+  t.after(() => cacheClient.close())
+
+  const seenQueries = []
+  const fakePool = {
+    async query(sql, params = []) {
+      seenQueries.push({ sql, params })
+      if (/PERCENTILE_CONT/i.test(sql)) {
+        return {
+          rows: [
+            {
+              requests: '4',
+              success: '4',
+              errors: '0',
+              status_429: '0',
+              status_529: '0',
+              status_503: '0',
+              stream_requests: '4',
+              ttft_samples: '4',
+              input_tokens: '400',
+              output_tokens: '100',
+              cache_read_tokens: '0',
+              cache_creation_tokens: '0',
+              prompt_tokens: '400',
+              total_cost: 0.2,
+              dur_samples: '4',
+              dur_avg: 150,
+              dur_max: 300,
+              dur_percentiles: [100, 220, 260, 295],
+              ttft_count: '4',
+              ttft_avg: 40,
+              ttft_max: 80,
+              ttft_percentiles: [30, 60, 70, 78],
+            },
+          ],
+        }
+      }
+      if (/SUBSTR\(created_at, 1, 16\)/i.test(sql)) {
+        return { rows: [{ minute: '2026-11-28T10:00', requests: '4', tokens: '500' }] }
+      }
+      if (/FROM request_attempts/i.test(sql)) {
+        return { rows: [{ selection_reason: 'sticky', n: '3' }] }
+      }
+      return { rows: [] }
+    },
+  }
+
+  const store = new RequestLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
+  t.after(() => store.db.close())
+  // Simulate PG engine for windowStatsAsync routing while keeping SQLite db for cleanup test below
+  const origEngine = store.db.engine
+  store.db.engine = 'postgres'
+  let syncRepoCalled = false
+  const origSyncWindow = store.repo.windowStats.bind(store.repo)
+  store.repo.windowStats = (...args) => {
+    syncRepoCalled = true
+    return origSyncWindow(...args)
+  }
+
+  const since = '2026-11-28T09:00:00.000Z'
+  const wTenant = await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.equal(syncRepoCalled, false, 'tenant PG windowStatsAsync must use native async pgPool, not sync repo')
+  assert.equal(wTenant.duration.p50_ms, 100)
+  assert.equal(wTenant.duration.p95_ms, 260)
+  assert.equal(wTenant.ttft.p99_ms, 78)
+
+  const pctQuery = seenQueries.find((q) => /PERCENTILE_CONT/i.test(q.sql))
+  assert.ok(pctQuery)
+  const pctCalls = pctQuery.sql.match(/PERCENTILE_CONT\s*\(/gi) || []
+  assert.equal(pctCalls.length, 2, 'must consolidate 8 scalar PERCENTILE_CONT calls into 2 array calls')
+  assert.match(pctQuery.sql, /PERCENTILE_CONT\(ARRAY\[0\.5, 0\.9, 0\.95, 0\.99\]\)/i)
+  assert.ok(pctQuery.params.includes('u_tenant_1'), 'owner_user_id must be pushed down to PG SQL')
+  assert.doesNotMatch(pctQuery.sql, /\bIFNULL\s*\(/i)
+
+  const attQuery = seenQueries.find((q) => /FROM request_attempts/i.test(q.sql))
+  assert.ok(attQuery?.params.includes('u_tenant_1'), 'sticky attempts query must filter by owner_user_id')
+
+  // P2: changing mutedErrorClasses must miss ops-window cache instead of returning stale cached entry
+  const queriesBeforeMute = seenQueries.length
+  await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.equal(seenQueries.length, queriesBeforeMute, 'same mutedErrorClasses hits SWR cache')
+  store.setConfig({ mutedErrorClasses: ['auth', 'rate_limit'] })
+  await store.windowStatsAsync({ since, owner_user_id: 'u_tenant_1' })
+  assert.ok(
+    seenQueries.length > queriesBeforeMute,
+    'changing mutedErrorClasses must produce a distinct ops-window cache key',
+  )
+
+  // PG2 SQLite parity: periodic store.cleanup() also prunes expired request_attempts
+  store.db.engine = origEngine
+  const attempts = new RequestAttemptsRepo(store.db)
+  attempts.record({
+    requestId: 'req-old-att',
+    attemptNo: 1,
+    startedAt: new Date(Date.now() - 30 * 86400_000).toISOString(),
+  })
+  attempts.record({
+    requestId: 'req-fresh-att',
+    attemptNo: 1,
+    startedAt: new Date().toISOString(),
+  })
+  const cleanRes = store.cleanup()
+  assert.equal(cleanRes.request_attempts, 1)
+  assert.equal(attempts.list('req-old-att').length, 0)
+  assert.equal(attempts.list('req-fresh-att').length, 1)
+
+  // Cross-instance / post-flush continuation merge fallback: when parent row is already
+  // persisted in DB (not in local PgLogWriter queue), mergeToolContinuationInQueue returns
+  // false and RequestLogStore falls back to pgWriter.flush() + DB mergeToolContinuation.
+  const parentRow = logOne(store, { model: 'gemini-2.5-pro', status: 200 })
+  const baseDur = Number(store.repo.getByRequestId?.(parentRow.request_id)?.duration_ms ?? parentRow.duration_ms ?? 0)
+  let flushCalls = 0
+  const fakeWriter = {
+    stats: () => ({ closed: false, activeChannels: 0 }),
+    pending: () => 1,
+    mergeToolContinuationInQueue: () => false,
+    async flush() {
+      flushCalls += 1
+      return { queued: 0 }
+    },
+  }
+  store._pgLogWriter = fakeWriter
+  const contCtx = store.start(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: {},
+      socket: { remoteAddress: '127.0.0.1' },
+    },
+    { protocol: 'google.gemini', pathName: '/v1beta/models/gemini-2.5-pro:generateContent' },
+  )
+  contCtx.t0 = Date.now() - 75
+  store.finish(contCtx, { merge_into_request_id: parentRow.request_id })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(flushCalls, 1, 'parent missing from local queue must trigger flush barrier before DB merge')
+  const merged = store.db.prepare('SELECT duration_ms FROM usage_logs WHERE request_id = ?').get(parentRow.request_id)
+  assert.ok(Number(merged.duration_ms) >= baseDur + 50, 'DB fallback merge must add continuation duration')
+})
+
+test('server shutdown drains requestLog.close() after flushWrites() and before closeCacheRuntime()', () => {
+  const serverSrc = fs.readFileSync(new URL('../../src/server.mjs', import.meta.url), 'utf8')
+  const flushIdx = serverSrc.indexOf('flushWrites()')
+  const closeLogIdx = serverSrc.indexOf('requestLog?.close?.()')
+  const closeCacheIdx = serverSrc.indexOf('closeCacheRuntime()', flushIdx)
+  assert.ok(flushIdx > 0, 'server.mjs shutdown must call flushWrites()')
+  assert.ok(closeLogIdx > flushIdx, 'server.mjs shutdown must drain requestLog.close() after flushWrites()')
+  assert.ok(closeCacheIdx > closeLogIdx, 'server.mjs shutdown must drain requestLog.close() before closeCacheRuntime()')
 })

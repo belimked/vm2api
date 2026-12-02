@@ -1,16 +1,77 @@
-import { test } from 'node:test'
+import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { handleCodexSearch } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_APP_VERSION, CODEX_SEARCH_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { readCodexAccounts } from '../../src/lib/vm/codex-slot.mjs'
-import { getVm } from '../../src/lib/vm/vm-registry.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { Readable } from 'node:stream'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
+
+function resolveSchedulerBin() {
+  for (const candidate of [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+    '/tmp/vm2api-sched-target/release/kin-scheduler',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+let sharedSchedRoot = null
+let sharedSchedulerRuntime = null
+let activeProjectRoot = null
+let searchReqSeq = 0
+
+async function syncProjectVms(root) {
+  activeProjectRoot = root
+  await sharedSchedulerRuntime.syncConfigNow('codex_search_test')
+  await sharedSchedulerRuntime.pushTelemetryNow()
+  for (const vm of listVms(root)) {
+    await sharedSchedulerRuntime.unrestNode(formatNodeKey('codex_vm', vm.id)).catch(() => {})
+  }
+}
+
+before(async () => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for handle-codex-search tests (set KIN_SCHEDULER_BIN)')
+  sharedSchedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-search-rust-sched-'))
+  sharedSchedulerRuntime = createSchedulerRuntime({
+    cfg: { paths: { data: sharedSchedRoot, project: sharedSchedRoot } },
+    getVms: () => (activeProjectRoot ? listVms(activeProjectRoot) : []),
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(sharedSchedRoot, 'run', 'scheduler.sock'),
+      tokenPath: path.join(sharedSchedRoot, 'run', 'scheduler.token'),
+      capFile: path.join(sharedSchedRoot, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  await sharedSchedulerRuntime.start({ waitMs: 5_000, startLoops: false })
+})
+
+after(async () => {
+  if (sharedSchedulerRuntime) {
+    await sharedSchedulerRuntime.shutdown({ drain: false, stopProcess: true })
+    sharedSchedulerRuntime = null
+  }
+  if (sharedSchedRoot) {
+    fs.rmSync(sharedSchedRoot, { recursive: true, force: true })
+    sharedSchedRoot = null
+  }
+})
 
 function writeGptVm(root, id, account = {}) {
   const dir = path.join(root, 'vms')
@@ -32,6 +93,7 @@ function upstream(status, payload, headers = {}) {
 }
 
 async function search(root, { body, headers = {}, ops = {} } = {}) {
+  await syncProjectVms(root)
   const res = { statusCode: 0, body: null, setHeader() {} }
   const logBag = {}
   const stats = { errors: 0, requests: 0, by_route: {} }
@@ -49,12 +111,12 @@ async function search(root, { body, headers = {}, ops = {} } = {}) {
     routing: {},
     projectRoot: root,
     ops,
+    schedulerRuntime: sharedSchedulerRuntime,
   })
   return { res, logBag, stats }
 }
 
 function tempRoot(name) {
-  resetOpenAIAccountRuntime()
   return fs.mkdtempSync(path.join(os.tmpdir(), `kin-codex-search-${name}-`))
 }
 
@@ -162,7 +224,7 @@ test('search adopts a token the kernel refreshed meanwhile instead of rotating a
         file,
         JSON.stringify({ accounts: [{ access_token: 'at-k', refresh_token: 'rt-k', chatgpt_account_id: 'vm-gpt-a' }] }),
       )
-      return upstream(401, { error: {} })
+      return upstream(401, { error: { code: 'invalid_grant' } })
     }
     return upstream(200, { output: 'ok' })
   }
@@ -204,6 +266,7 @@ test('search passes a backend 404 through without trying other slots', async () 
 test('the alpha/search route authenticates, logs and reaches the Codex search hop', async () => {
   const root = tempRoot('route')
   writeGptVm(root, 'vm-gpt-a') // no SOCKS5 bound: the hop must stop at proxy_required
+  await syncProjectVms(root)
   const rows = []
   const { handleSearch } = createHandleProtocol({
     cfg: { limits: { max_body_bytes: 1 << 20 }, rewrite: { enabled: false }, paths: { project: root } },
@@ -216,10 +279,14 @@ test('the alpha/search route authenticates, logs and reaches the Codex search ho
       req.apiKeyKind = 'managed'
       return true
     },
-    requestLog: { start: () => ({ request_id: 'req-search' }), finish: (_ctx, row) => rows.push(row) },
+    requestLog: {
+      start: () => ({ request_id: `req-search-${++searchReqSeq}` }),
+      finish: (_ctx, row) => rows.push(row),
+    },
     stats: { errors: 0, requests: 0, by_route: {} },
     groupsRepo: { rateMultiplier: () => 1 },
     routingConfig: {},
+    schedulerRuntime: sharedSchedulerRuntime,
   })
   const req = Readable.from([Buffer.from('{"model":"gpt-6.1-sol","commands":{"search_query":[{"q":"x"}]}}')])
   req.headers = { 'user-agent': 'codex_exec/0.160.1' }
@@ -243,4 +310,78 @@ test('the alpha/search route authenticates, logs and reaches the Codex search ho
   assert.equal(rows[0].vm_id, 'vm-gpt-a')
   assert.equal(rows[0].api_key_kind, 'managed')
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('search parks explicit 401/403 revocation, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
+  const root = tempRoot('errors')
+  writeGptVm(root, 'vm-gpt-1')
+  writeGptVm(root, 'vm-gpt-2')
+  writeGptVm(root, 'vm-gpt-3')
+  writeGptVm(root, 'vm-gpt-4')
+  const responses = [
+    upstream(403, { error: { code: 'token_revoked', message: 'Token has been revoked' } }),
+    upstream(401, { error: { code: 'invalid_grant', message: 'Token has been revoked' } }),
+    upstream(403, { error: { code: 'account_deactivated' } }),
+    upstream(200, { output: 'recovered' }),
+  ]
+  const seen = []
+  const fetchImpl = async (_url, init) => {
+    const account = init.headers['chatgpt-account-id']
+    const idx = seen.length
+    seen.push(account)
+    return responses[idx] || upstream(200, { output: 'recovered' })
+  }
+  const { res } = await search(root, { ops: { fetchImpl } })
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body.output, 'recovered')
+  assert.equal(seen.length, 4)
+  assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')
+
+  // 503 rewrite for non-diagnostic clients vs pass-through 503 for master panelDiagnostics
+  const root503 = tempRoot('503')
+  writeGptVm(root503, 'vm-gpt-only')
+  await syncProjectVms(root503)
+  const sentHeaders = {}
+  const makeRes = () => ({
+    statusCode: 0,
+    body: null,
+    setHeader(k, v) {
+      sentHeaders[k] = v
+    },
+  })
+  const rClient = makeRes()
+  await handleCodexSearch({
+    req: { headers: { 'user-agent': 'codex_exec/0.160.1' }, apiKeyKind: 'managed' },
+    res: rClient,
+    body: { id: 's1', model: 'gpt-6.1-sol', commands: { search_query: [{ q: 'x' }] } },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((rClient.statusCode = s), (rClient.body = b)),
+    routing: {},
+    projectRoot: root503,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(rClient.statusCode, 429)
+  assert.ok(Number(sentHeaders['retry-after']) >= 1)
+
+  const rDiag = makeRes()
+  await handleCodexSearch({
+    req: { headers: { 'user-agent': 'codex_exec/0.160.1', 'x-kin-vm': 'vm-gpt-only' }, apiKeyKind: 'master' },
+    res: rDiag,
+    body: { id: 's2', model: 'gpt-6.1-sol', commands: { search_query: [{ q: 'x' }] } },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((rDiag.statusCode = s), (rDiag.body = b)),
+    routing: {},
+    projectRoot: root503,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(rDiag.statusCode, 503)
+
+  fs.rmSync(root, { recursive: true, force: true })
+  fs.rmSync(root503, { recursive: true, force: true })
 })

@@ -1,10 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
-import type { VmPatch } from '@/lib/api'
+import { describe, expect, it } from 'vitest'
 import {
   ccEntrypointFromCompat,
   cchEnabledFromCompat,
-  inheritProtocolOnSlots,
-  protocolInheritPatch,
+  preservePrunedToolResultsFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 
 describe('ccEntrypointFromCompat', () => {
@@ -25,77 +24,29 @@ describe('cchEnabledFromCompat', () => {
   })
 })
 
-describe('protocolInheritPatch', () => {
-  it('returns null when the slot already inherits', () => {
+describe('tool call history pruning cache settings', () => {
+  it('defaults preserve_pruned_tool_results to false and honors explicit true', () => {
+    expect(preservePrunedToolResultsFromCompat(undefined)).toBe(false)
+    expect(preservePrunedToolResultsFromCompat({})).toBe(false)
     expect(
-      protocolInheritPatch({
-        id: 'vm-05',
-        persona_preset: '',
-        inference_engine: null,
+      preservePrunedToolResultsFromCompat({
+        preserve_pruned_tool_results: true,
       })
-    ).toBeNull()
-  })
-  it('clears explicit persona so settings → 协议 wins', () => {
-    expect(
-      protocolInheritPatch({
-        id: 'vm-10',
-        persona_preset: 'official',
-        inference_engine: 'rust',
-      })
-    ).toEqual({ persona_preset: '' })
+    ).toBe(true)
   })
 
-  it('does not strip a slot engine on protocol save', () => {
-    expect(
-      protocolInheritPatch({
-        id: 'vm-10',
-        persona_preset: '',
-        inference_engine: 'go',
-      })
-    ).toBeNull()
-  })
-
-  it('does not inherit Claude engine onto GPT slots', () => {
-    expect(
-      protocolInheritPatch({
-        id: 'vm-gpt',
-        platform: 'openai',
-        family: 'codex',
-        inference_engine: 'rust',
-      })
-    ).toBeNull()
-  })
-})
-
-describe('inheritProtocolOnSlots', () => {
-  it('patches only slots that override the protocol page', async () => {
-    const apply = vi.fn(async (_id: string, _body: VmPatch) => ({}) as const)
-    const result = await inheritProtocolOnSlots(
-      [
-        { id: 'vm-05', persona_preset: 'official', inference_engine: 'rust' },
-        { id: 'vm-13', persona_preset: '', inference_engine: null },
-      ],
-      apply
-    )
-    expect(result).toEqual({ changed: 1, errors: [] })
-    expect(apply).toHaveBeenCalledTimes(1)
-    expect(apply).toHaveBeenCalledWith('vm-05', {
-      persona_preset: '',
-    })
-  })
-
-  it('keeps going when one slot fails', async () => {
-    const apply = vi.fn(async (id: string) => {
-      if (id === 'vm-05') throw new Error('config_missing')
-    })
-    const result = await inheritProtocolOnSlots(
-      [
-        { id: 'vm-05', persona_preset: 'official' },
-        { id: 'vm-06', persona_preset: 'zero' },
-      ],
-      apply
-    )
-    expect(result.changed).toBe(1)
-    expect(result.errors).toEqual([{ id: 'vm-05', message: 'config_missing' }])
+  it('defaults tool_result_prune_cache_mib to 32 and accepts 16/32/64/128 only', () => {
+    expect(toolResultPruneCacheMibFromCompat(undefined)).toBe(32)
+    expect(toolResultPruneCacheMibFromCompat({})).toBe(32)
+    for (const mib of [16, 32, 64, 128] as const) {
+      expect(
+        toolResultPruneCacheMibFromCompat({ tool_result_prune_cache_mib: mib })
+      ).toBe(mib)
+    }
+    for (const bad of [0, 8, 24, 256, '64', true, null]) {
+      expect(
+        toolResultPruneCacheMibFromCompat({ tool_result_prune_cache_mib: bad })
+      ).toBe(32)
+    }
   })
 })

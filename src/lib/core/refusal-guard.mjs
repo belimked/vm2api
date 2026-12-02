@@ -27,7 +27,246 @@ export const REFUSAL_DEVICE_BLOCK_SETTING = 'refusal_device_block_enabled'
 export const REFUSAL_SESSION_BLOCK_SETTING = 'refusal_session_block_enabled'
 export const REFUSAL_SIMILARITY_CHOICES = Object.freeze([80, 85, 90, 95])
 export const RISK_AUDIT_SETTING = 'risk_audit_policy'
-export const DEFAULT_BAN_STEPS = Object.freeze([10, 1440, 0])
+export const DEFAULT_BAN_STEPS = Object.freeze([10, 10, 0])
+export const UPSTREAM_400_SESSION_BLOCK_MS = 10 * 60_000
+export const UPSTREAM_400_SESSION_REASON = 'upstream_400'
+
+/**
+ * Single source of truth for upstream HTTP 400 classification & session-block sanitization.
+ *
+ * - `blockSession: false` (cleaned/excluded): account, billing, credential, gateway-local,
+ *   or model-availability errors that are NOT caused by a poisoned caller session.
+ * - `blockSession: true` (10m session cooldown): session-history corruption, deterministic
+ *   client schema/structure errors, third-party rejections, policy refusals, or unclassified
+ *   real upstream 400s that would otherwise loop and keep hammering upstream.
+ */
+export const UPSTREAM_400_CATEGORIES = Object.freeze({
+  // --- Cleaned / Excluded (do NOT block caller session) ---
+  auto_mode_classifier: Object.freeze({ label: '自动模式分类器侧请求', blockSession: false, group: 'skip' }),
+  gateway_local: Object.freeze({ label: '网关/内核本地前置拒绝', blockSession: false, group: 'skip' }),
+  account_disabled: Object.freeze({ label: '上游账号/组织被禁用或受限', blockSession: false, group: 'skip' }),
+  auth_credential: Object.freeze({ label: '上游凭据或鉴权失效', blockSession: false, group: 'skip' }),
+  billing_credit: Object.freeze({ label: '上游账号余额或额度不足', blockSession: false, group: 'skip' }),
+  model_unavailable: Object.freeze({ label: '上游模型不可用或无权限', blockSession: false, group: 'skip' }),
+
+  // --- Blocked for 10m (prevent repeat upstream 400 loops) ---
+  policy_refusal: Object.freeze({ label: '上游内容/使用政策拒答', blockSession: true, group: 'session_block' }),
+  third_party_client: Object.freeze({ label: '第三方客户端计费拒绝', blockSession: true, group: 'session_block' }),
+  context_too_long: Object.freeze({ label: '上下文或 Token 超限', blockSession: true, group: 'session_block' }),
+  tool_pair_broken: Object.freeze({ label: '工具调用历史配对损坏', blockSession: true, group: 'session_block' }),
+  thinking_history_broken: Object.freeze({
+    label: 'Thinking/推理签名或配置损坏',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  search_or_cache_invalid: Object.freeze({
+    label: '搜索加密块或缓存标记非法',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  media_invalid: Object.freeze({ label: '图片/文档附件超限或损坏', blockSession: true, group: 'session_block' }),
+  message_structure_invalid: Object.freeze({
+    label: '消息角色或空内容结构损坏',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  tool_schema_invalid: Object.freeze({
+    label: '工具 Schema 或参数校验失败',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  state_reference_invalid: Object.freeze({
+    label: '会话/响应引用 ID 已失效',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  beta_or_header_invalid: Object.freeze({
+    label: 'Beta 请求头或采样参数非法',
+    blockSession: true,
+    group: 'session_block',
+  }),
+  unknown: Object.freeze({ label: '其他上游 400 请求错误', blockSession: true, group: 'session_block' }),
+})
+
+export function isUpstream400Reason(reason) {
+  return (
+    typeof reason === 'string' &&
+    (reason === UPSTREAM_400_SESSION_REASON || reason.startsWith(`${UPSTREAM_400_SESSION_REASON}:`))
+  )
+}
+
+export function upstream400ReasonFor(category) {
+  const key = Object.hasOwn(UPSTREAM_400_CATEGORIES, category) ? category : 'unknown'
+  return `${UPSTREAM_400_SESSION_REASON}:${key}`
+}
+
+export function upstream400CategoryFromReason(reason) {
+  if (!isUpstream400Reason(reason)) return ''
+  if (reason === UPSTREAM_400_SESSION_REASON) return 'unknown'
+  const suffix = reason.slice(UPSTREAM_400_SESSION_REASON.length + 1).trim()
+  return Object.hasOwn(UPSTREAM_400_CATEGORIES, suffix) ? suffix : 'unknown'
+}
+
+export function upstream400CategoryLabel(category) {
+  const meta = Object.hasOwn(UPSTREAM_400_CATEGORIES, category) ? UPSTREAM_400_CATEGORIES[category] : null
+  return meta ? meta.label : ''
+}
+
+export const DEFAULT_COMMERCIAL_400_PRESET = 'commercial_warn'
+
+export const SESSION_BLOCK_COPY_SCENARIOS = Object.freeze([
+  Object.freeze({ id: 'third_party_client', label: '商用 400 · 第三方伪装 / 高频重试' }),
+  Object.freeze({ id: 'flagged_session', label: 'Flag Session · 会话被 Anthropic 标记' }),
+  Object.freeze({ id: 'api_error_refusal', label: 'API Error Refusal · 违规拒答（封会话与设备）' }),
+  Object.freeze({ id: 'unable_to_respond', label: 'Unable to Respond · 上游策略违规（封锁会话）' }),
+  Object.freeze({ id: 'upstream_400', label: '上游 400 临时封锁（10 分钟）' }),
+  Object.freeze({ id: 'jev_session', label: 'JEV / 风控策略封禁会话' }),
+])
+
+/**
+ * Five selectable copy presets for blocked-session and commercial-400 notices (SSOT).
+ * Commercial 400 notice defaults OFF (`commercial_400_notice_enabled: false`).
+ */
+const SESSION_BLOCK_COPY_TEMPLATES = Object.freeze([
+  Object.freeze({
+    id: 'commercial_warn',
+    label: '严正风控警告（商用 400）',
+    description: '明确指出异常调用、非官方客户端伪装与高频自动重试风险，适合商用分组强提醒。',
+    messages: Object.freeze({
+      third_party_client:
+        '我们的自动化检测系统发现您的账号有异常调用行为：\n' +
+        '在仅限 Claude Code 分组里，大量请求伪装成 ClaudeCode，实际来自其他客户端或转接程序；\n' +
+        '短时间内有大量自动重试。\n' +
+        '这些请求已被系统自动拒绝，请停止，并按各分组的使用说明调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+      flagged_session:
+        '我们的自动化检测系统发现当前会话存在异常调用行为：\n' +
+        '此会话已被 Anthropic 标记（Flag Session），继续沿用会持续触发上游拒绝与高频重试。\n' +
+        '这些请求已被系统自动拒绝，请停止使用此会话并开启新会话。\n' +
+        '如果继续，我们会限制或停用账号。',
+      api_error_refusal:
+        '我们的自动化检测系统发现当前会话触发严重内容违规（API Error Refusal）：\n' +
+        '系统已自动拒绝本次请求，{punishment}。\n' +
+        '请立即停止自动重试并按各分组的使用说明规范调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+      unable_to_respond:
+        '我们的自动化检测系统发现当前会话触发上游使用政策限制（Unable to Respond）：\n' +
+        '系统已自动封锁当前会话并拒绝后续请求，请立即停止重试并开启新会话。\n' +
+        '如果继续高频重试，我们会限制或停用账号。',
+      upstream_400:
+        '我们的自动化检测系统发现当前会话持续触发上游 400 错误{category_suffix}：\n' +
+        '短时间内大量自动重试已被系统自动拦截并临时封锁当前会话{expires_suffix}。\n' +
+        '请停止重试，排查请求参数后开启新会话；如果继续，我们会限制或停用账号。',
+      jev_session:
+        '我们的自动化检测系统发现您的账号在当前会话有异常调用行为：\n' +
+        '当前会话已被风控系统自动拒绝并封锁{expires_suffix}，请停止并按各分组的使用说明调用。\n' +
+        '如果继续，我们会限制或停用账号。',
+    }),
+  }),
+  Object.freeze({
+    id: 'gentle',
+    label: '温和提醒（友好商用）',
+    description: '语气柔和友好，引导用户开启新会话并规范调用，降低正常用户抵触。',
+    messages: Object.freeze({
+      third_party_client:
+        '温馨提示：当前分组仅支持官方 Claude Code 客户端调用。系统检测到异常客户端特征或短时间高频自动重试，已暂时拒绝本次请求，请停止重试并按分组说明规范调用，以免影响账号正常使用。',
+      flagged_session:
+        '温馨提示：此会话已被 Anthropic 标记，继续沿用将无法获得正常回复。为避免触发更多异常重试，系统已暂停转发此会话，请您开启新会话继续使用。',
+      api_error_refusal:
+        '温馨提示：此会话因内容触发上游安全拒答（API Error Refusal），{punishment}。请暂勿继续重试，调整调用内容后再尝试。',
+      unable_to_respond:
+        '温馨提示：此会话触发了上游使用政策限制（Unable to Respond），系统已自动封锁当前会话以防止无效重试。请您开启新会话并调整表达后继续使用。',
+      upstream_400:
+        '温馨提示：当前会话因上游 400 请求异常{category_suffix}已临时封锁{expires_suffix}。请先停止自动重试，检查上下文或客户端参数后开启新会话再试。',
+      jev_session:
+        '温馨提示：当前会话已触发平台风控保护并被封锁{expires_suffix}。请您停止重试并开启新会话，按各分组的使用说明正常调用。',
+    }),
+  }),
+  Object.freeze({
+    id: 'concise',
+    label: '简洁规范（直白清晰）',
+    description: '短句直达触发原因与处置结果，无多余措辞，适合终端与开发者直接阅读。',
+    messages: Object.freeze({
+      third_party_client:
+        '请求已拒绝：检测到非官方客户端调用或短时间大量自动重试，请按分组说明规范调用，继续异常将限制账号。',
+      flagged_session: '请求已拒绝：此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      api_error_refusal: '请求已拒绝：此会话违规请求（API Error Refusal），{punishment}，请停止重试。',
+      unable_to_respond: '请求已拒绝：此会话触发上游违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      upstream_400: '请求已拒绝：此会话触发上游 400 错误{category_suffix}，已临时封锁{expires_suffix}，请开启新会话。',
+      jev_session: '请求已拒绝：此会话已被风控系统封锁{expires_suffix}，请停止重试并开启新会话。',
+    }),
+  }),
+  Object.freeze({
+    id: 'support',
+    label: '平台合规公告（企业工单风）',
+    description: '采用正式平台风控通知与管理员核查指引口吻，适合企业与商业订阅服务。',
+    messages: Object.freeze({
+      third_party_client:
+        '[风控通知] 系统监测到当前账号在仅限 Claude Code 分组存在非规范客户端接入或短时间高频自动重试行为，请求已被自动拦截。请立即停止异常转接并遵循分组接入规范；若持续触发，平台将按规则限制或停用账号，如有疑问请联系管理员。',
+      flagged_session:
+        '[风控通知] 当前会话已被上游服务方（Anthropic）标记为异常会话，平台已自动停止该会话的后续转发。请勿继续复用此会话，新建会话即可恢复正常调用。',
+      api_error_refusal:
+        '[风控通知] 当前会话因触发上游违规拒答（API Error Refusal），{punishment}。请立即停止自动重试；如需核查或申诉，请保留请求 ID 联系管理员。',
+      unable_to_respond:
+        '[风控通知] 当前会话因触及上游使用政策（Unable to Respond）已被平台自动封锁。为保护账号额度与服务稳定性，请停止重试并开启新会话。',
+      upstream_400:
+        '[风控通知] 当前会话因上游返回 400 请求异常{category_suffix}已进入临时保护拦截{expires_suffix}。请暂停自动重试，排查请求参数或新建会话后再行调用。',
+      jev_session:
+        '[风控通知] 当前会话已命中平台安全风控策略并被限制访问{expires_suffix}。请按各分组使用说明规范调用；如存在误判，请保留请求 ID 联系管理员处理。',
+    }),
+  }),
+  Object.freeze({
+    id: 'bilingual',
+    label: '中英双语（国际商用）',
+    description: '中英文对照返回，兼顾中文运营提示与海外或英文客户端展示。',
+    messages: Object.freeze({
+      third_party_client:
+        '检测到仅限 Claude Code 分组存在非官方客户端调用或短时间大量自动重试，请求已被拒绝，请停止并按分组说明调用，继续异常将限制或停用账号。 / Unusual client behavior or excessive automatic retries detected on this Claude Code-only group. Request rejected; please stop retrying and follow group usage guidelines to avoid account restriction.',
+      flagged_session:
+        '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。 / This session has been flagged by Anthropic. Please stop using this session and start a new one.',
+      api_error_refusal:
+        '此会话触发违规拒答，{punishment}，请停止重试。 / This session triggered an API Error refusal. {punishment_en}; please stop retrying.',
+      unable_to_respond:
+        '此会话触发上游使用政策违规，已封锁当前会话，请开启新会话。 / This session triggered an upstream usage policy restriction (Unable to Respond) and has been blocked. Please start a new session.',
+      upstream_400:
+        '此会话因上游 400 错误{category_suffix}已临时封锁{expires_suffix}，请停止重试并开启新会话。 / This session is temporarily blocked{expires_suffix_en} due to an upstream HTTP 400 error. Please stop retrying and start a new session.',
+      jev_session:
+        '此会话已被风控系统封锁{expires_suffix}，请停止当前会话并规范调用。 / This session has been blocked by risk control{expires_suffix_en}. Please stop retrying and follow usage guidelines.',
+    }),
+  }),
+])
+
+// Panel previews receive complete copy; punishment placeholders stay inside the renderer.
+export const SESSION_BLOCK_COPY_PRESETS = Object.freeze(
+  SESSION_BLOCK_COPY_TEMPLATES.map((preset) =>
+    Object.freeze({
+      ...preset,
+      messages: Object.freeze({
+        ...preset.messages,
+        api_error_refusal: renderSessionBlockTemplate(preset.messages.api_error_refusal, {
+          punishment: { sessionBlocked: true },
+        }),
+      }),
+    }),
+  ),
+)
+
+const SESSION_BLOCK_COPY_PRESET_MAP = new Map(SESSION_BLOCK_COPY_TEMPLATES.map((preset) => [preset.id, preset]))
+
+export function normalizeSessionBlockCopyPreset(value) {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return SESSION_BLOCK_COPY_PRESET_MAP.has(id) ? id : null
+}
+
+export function isUpstreamSessionBlockReason(reason) {
+  return (
+    reason === 'upstream:usage_policy' ||
+    reason === 'upstream:flagged_session' ||
+    reason === 'upstream:api_error_refusal' ||
+    reason === 'upstream:unable_to_respond'
+  )
+}
+
 const DEFAULT_RISK_POLICY = Object.freeze({
   ban_steps: DEFAULT_BAN_STEPS,
   blocked_tools: [],
@@ -38,6 +277,8 @@ const DEFAULT_RISK_POLICY = Object.freeze({
   downgrade_model: '',
   route_margin: 0.15,
   model_margin: 0.05,
+  commercial_400_notice_enabled: false,
+  commercial_400_preset: DEFAULT_COMMERCIAL_400_PRESET,
 })
 
 export function isRefusalGuardEnabled(readSetting) {
@@ -70,12 +311,93 @@ export function blockedRiskTool(inbound, body, rules = []) {
       for (const name of [tool?.name, tool?.function?.name, tool?.type]) {
         if (typeof name === 'string') names.add(name.trim().toLowerCase())
       }
+      for (const decl of [
+        ...(Array.isArray(tool?.functionDeclarations) ? tool.functionDeclarations : []),
+        ...(Array.isArray(tool?.function_declarations) ? tool.function_declarations : []),
+      ]) {
+        if (typeof decl?.name === 'string') names.add(decl.name.trim().toLowerCase())
+      }
     }
   }
   return rules.find((rule) => names.has(rule.name.toLowerCase())) || null
 }
 
 const ATTACHMENT_TYPES = new Set(['document', 'file', 'input_file', 'image', 'image_url', 'input_image', 'input_audio'])
+
+function geminiTargetOf(source) {
+  if (!source || typeof source !== 'object') return null
+  if (
+    source.contents !== undefined ||
+    source.systemInstruction !== undefined ||
+    source.system_instruction !== undefined
+  ) {
+    return source
+  }
+  const nested = source.request
+  if (
+    nested &&
+    typeof nested === 'object' &&
+    (nested.contents !== undefined || nested.systemInstruction !== undefined || nested.system_instruction !== undefined)
+  ) {
+    return nested
+  }
+  return null
+}
+
+function geminiPartsText(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(geminiPartsText).filter(Boolean).join('\n')
+  if (!value || typeof value !== 'object') return ''
+  if (value.functionResponse || value.function_response) return ''
+  if (typeof value.text === 'string') return value.text
+  if (Array.isArray(value.parts)) return geminiPartsText(value.parts)
+  return ''
+}
+
+function geminiPromptParts(source) {
+  const target = geminiTargetOf(source)
+  if (!target) return { systems: [], users: [] }
+  const systems = []
+  const users = []
+  for (const sys of [target.systemInstruction, target.system_instruction]) {
+    const text = geminiPartsText(sys)
+    if (text) systems.push(text)
+  }
+  const rawContents = target.contents
+  if (typeof rawContents === 'string') {
+    if (rawContents) users.push(rawContents)
+  } else if (Array.isArray(rawContents)) {
+    for (const item of rawContents) {
+      if (typeof item === 'string') {
+        if (item) users.push(item)
+        continue
+      }
+      if (!item || typeof item !== 'object') continue
+      const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+      if (role === 'system' || role === 'developer') {
+        const text = geminiPartsText(item)
+        if (text) systems.push(text)
+        continue
+      }
+      if (role && role !== 'user') continue
+      const text = geminiPartsText(item)
+      if (text) users.push(text)
+    }
+  }
+  return { systems, users }
+}
+
+function geminiPromptText(inbound, body) {
+  const sources = body && body !== inbound ? [inbound, body] : [inbound]
+  const systems = []
+  const users = []
+  for (const source of sources) {
+    const part = geminiPromptParts(source)
+    systems.push(...part.systems)
+    users.push(...part.users)
+  }
+  return [...systems, ...users].join('\n')
+}
 
 function* refusalAttachments(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
@@ -92,17 +414,36 @@ function* refusalAttachments(body) {
     if (!Array.isArray(node.content)) continue
     for (let index = node.content.length - 1; index >= 0; index--) pending.push(node.content[index])
   }
+  const gemini = geminiTargetOf(body)
+  if (Array.isArray(gemini?.contents)) {
+    for (const item of gemini.contents) {
+      if (!item || typeof item !== 'object') continue
+      const role = typeof item.role === 'string' ? item.role.trim().toLowerCase() : ''
+      if (role && role !== 'user') continue
+      if (!Array.isArray(item.parts)) continue
+      for (const part of item.parts) {
+        if (!part || typeof part !== 'object') continue
+        if (part.inlineData || part.inline_data || part.fileData || part.file_data) {
+          yield part
+        }
+      }
+    }
+  }
 }
 
 export function refusalFingerprint(body = {}, inbound = body) {
   const prompt = extractPrompt(inbound, body)
+  const geminiPrompt = geminiPromptText(inbound, body)
   const model = String(body?.model || inbound?.model || '')
     .trim()
     .toLowerCase()
+  const bodyTools = toolNamesOf(body)
   const payload = {
     model,
-    prompt: normalizeText([prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : ''].join('\n')),
-    tools: toolNamesOf(body).length ? toolNamesOf(body) : toolNamesOf(inbound),
+    prompt: normalizeText(
+      [prompt.joined, typeof inbound?.prompt === 'string' ? inbound.prompt : '', geminiPrompt].join('\n'),
+    ),
+    tools: bodyTools.length ? bodyTools : toolNamesOf(inbound),
   }
   const attachments = [...refusalAttachments(inbound ?? body)].map((item) =>
     createHash('sha256').update(JSON.stringify(item)).digest('hex'),
@@ -186,6 +527,39 @@ export function isUpstreamRefusal(result = {}, extra = {}) {
   return codes.some(isContentPolicyErrorCode)
 }
 
+const API_ERROR_REFUSAL_RE =
+  /(?:^|\n)\s*(?:api[ _-]*error\s*:\s*)?(?:refusal|content_filter_refusal)\s*[.!]?\s*(?=$|\n)/i
+const UNABLE_TO_RESPOND_RE = /\bunable\s+to\s+respond(?:\s+to\s+this\s+request)?\b|\bunable\s+to\s+responses?\b/i
+const API_REFUSAL_ERROR_CODES = new Set(['content_filter_refusal', 'content_filter', 'refusal'])
+
+function classifyUpstreamRefusalSubtype(result, lowerText) {
+  if (result?.finalState === 'content_filter') return 'upstream:api_error_refusal'
+  const stop = String(result?.stopReason || result?.body?.stop_reason || '').toLowerCase()
+  if (stop === 'refusal') return 'upstream:api_error_refusal'
+  const blocks = result?.body?.content
+  if (Array.isArray(blocks) && blocks.some((b) => b?.type === 'refusal' && String(b.refusal || b.text || '').trim())) {
+    return 'upstream:api_error_refusal'
+  }
+  const error = result?.body?.error
+  const codes = [
+    error?.code,
+    error?.upstream_code,
+    error?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.type,
+    result?.body?.code,
+    result?.code,
+    result?.error_code,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase())
+  if (codes.some((code) => API_REFUSAL_ERROR_CODES.has(code)) || API_ERROR_REFUSAL_RE.test(lowerText)) {
+    return 'upstream:api_error_refusal'
+  }
+  if (UNABLE_TO_RESPOND_RE.test(lowerText)) return 'upstream:unable_to_respond'
+  return 'upstream:usage_policy'
+}
+
 export function upstreamRiskReason(result, phrases = []) {
   const status = Number(result?.status)
   const httpStatus = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status)
@@ -223,12 +597,387 @@ export function upstreamRiskReason(result, phrases = []) {
   ) {
     return 'upstream:flagged_session'
   }
-  if (isUpstreamRefusal(result) || (failed && isUsagePolicyErrorMessage(text))) return 'upstream:usage_policy'
+  if (isUpstreamRefusal(result) || (failed && (isUsagePolicyErrorMessage(text) || API_ERROR_REFUSAL_RE.test(text)))) {
+    return classifyUpstreamRefusalSubtype(result, text)
+  }
   if (!isRejection) return ''
   return phrases.some((phrase) => text.includes(phrase.trim().toLowerCase())) ? 'upstream:configured_policy' : ''
 }
 
-function refusalBlockSuffix(match) {
+const AUTH_ACCOUNT_BAN_RE =
+  /\b(?:organization_disabled|account_disabled|account_suspended|account\s+has\s+been\s+(?:disabled|suspended|banned|terminated)|this\s+organization\s+has\s+been\s+disabled)\b/i
+
+const UPSTREAM_400_GATEWAY_LOCAL_CODES = new Set([
+  'invalid_kernel_request',
+  'invalid_envelope',
+  'classifier_model_incompatible',
+  'classifier_runtime_unsupported',
+  'classifier_invalid_cache',
+  'invalid_request_context',
+  'slot_oauth_unavailable',
+])
+const UPSTREAM_400_LICENSE_CODE_RE =
+  /^license_(?:required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/i
+const UPSTREAM_400_ACCOUNT_DISABLED_RE =
+  /organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported/i
+const UPSTREAM_400_AUTH_CREDENTIAL_CODES = new Set([
+  'authentication_error',
+  'oauth_revoked',
+  'token_revoked',
+  'invalid_grant',
+  'invalid_api_key',
+  'gemini_oauth_required',
+])
+const UPSTREAM_400_AUTH_CREDENTIAL_RE =
+  /\b(?:token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|api[_\s-]?key[_\s-]+(?:not[_\s-]+valid|invalid|expired)|invalid[_\s-]+x-api-key|credential[_\s-]+(?:needs refresh|refresh failed|required)|slot has no credential)\b/i
+const UPSTREAM_400_BILLING_CREDIT_CODES = new Set([
+  'billing_error',
+  'insufficient_quota',
+  'usage_limit_reached',
+  'billing_hard_limit_reached',
+])
+const UPSTREAM_400_BILLING_CREDIT_RE =
+  /credit balance is too low|extra usage required|usage credits? (?:are )?required|out of extra usage|you['’]?ve hit your limit|insufficient[_\s-]?(?:quota|credits?|balance|funds)|billing[_\s-]?(?:hard[_\s-]?limit|not[_\s-]?active|error)|exceeded your current quota|plan does not include/i
+const UPSTREAM_400_MODEL_UNAVAILABLE_CODES = new Set([
+  'model_not_found',
+  'model_not_supported',
+  'model_not_allowed',
+  'unsupported_model',
+  'gemini_model_unavailable',
+])
+const UPSTREAM_400_MODEL_UNAVAILABLE_RE =
+  /\bthe model\b[^.\n]{0,80}\b(?:does not exist|not found|is not supported|not supported|not available|has been (?:deprecated|decommissioned|retired)|access)\b|\b(?:unknown|invalid|unsupported)\s+model(?:\s+(?:id|name))?\b|\bmodel\b[^.\n]{0,60}\b(?:not found|does not exist|is not supported|has been deprecated|has been retired|decommissioned)\b/i
+const UPSTREAM_400_CONTEXT_TOO_LONG_CODES = new Set([
+  'context_length_exceeded',
+  'prompt_too_long',
+  'request_too_large',
+  'max_tokens_exceeded',
+])
+const UPSTREAM_400_CONTEXT_TOO_LONG_RE =
+  /prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window/i
+const UPSTREAM_400_TOOL_PAIR_RE =
+  /tool_use_id|tool_use[^.\n]{0,120}tool_result|tool_result[^.\n]{0,120}(?:required|missing|expected|without)|no tool (?:output|call) found for function call|function[_\s-]?(?:call|response) turn (?:must come|comes) immediately|number of function response parts|tool_call_id/i
+const UPSTREAM_400_THINKING_CODES = new Set(['thinking_incompatible'])
+const UPSTREAM_400_THINKING_RE =
+  /invalid signature in thinking|thinking(?: or redacted_thinking)? blocks?[^.\n]{0,120}cannot be modified|expected [`'"]?thinking|must contain thinking|each thinking block|thinking\.budget_tokens|adaptive thinking|does not support adaptive|thought[_\s-]?signature|between_tools|reasoning[^.\n]{0,80}encrypted_content|encrypted_content[^.\n]{0,80}reasoning/i
+const UPSTREAM_400_SEARCH_OR_CACHE_RE =
+  /cache_control|maximum of \d+ blocks with [`'"]?cache_control|`?search_result`?\s+block|web_search_result|encrypted_content/i
+const UPSTREAM_400_MEDIA_CODES = new Set([
+  'image_too_large',
+  'invalid_image',
+  'invalid_image_format',
+  'invalid_image_url',
+])
+const UPSTREAM_400_MEDIA_RE =
+  /image dimensions? exceed max allowed size|could not process (?:image|pdf|document|audio|video)|image exceeds \d+\s*mb|invalid (?:image|media_type|mime_type|base64)|unsupported (?:image|media|mime|file) (?:type|format)|unable to (?:download|decode|parse) (?:image|media|document)|base64[^.\n]{0,60}(?:invalid|decode|corrupt)|inline_data[^.\n]{0,60}(?:invalid|mime)/i
+const UPSTREAM_400_MESSAGE_STRUCTURE_CODES = new Set(['invalid_messages', 'invalid_content'])
+const UPSTREAM_400_MESSAGE_STRUCTURE_RE =
+  /roles must alternate|conversation must (?:end|start)|final (?:assistant )?message|messages?:[^.\n]{0,80}(?:end|start)[^.\n]{0,80}(?:user|assistant)|must (?:end|start) with a user|must have non-empty content|content blocks? must be non-empty|empty (?:text|content|message|messages)|alternate between user and model|contents[^.\n]{0,60}must not be empty|at least one message|messages[^.\n]{0,40}cannot be empty/i
+const UPSTREAM_400_TOOL_SCHEMA_CODES = new Set([
+  'invalid_json_schema',
+  'invalid_request_schema',
+  'invalid_function_parameters',
+  'unknown_parameter',
+  'missing_required_parameter',
+])
+const UPSTREAM_400_TOOL_SCHEMA_RE =
+  /invalid_json_schema|invalid schema for [`'"]?tools|unsatisfiable schema|additionalProperties|output_config|tool_choice|input_schema|extra inputs are not permitted|input tag\b.+\bdoes not match|field required|input should be|invalid json payload received|unknown name [`'"]|invalid_type|missing required parameter|unknown parameter|\btools\.\d+/i
+const UPSTREAM_400_STATE_REF_CODES = new Set([
+  'previous_response_not_found',
+  'item_not_found',
+  'conversation_not_found',
+  'thread_not_found',
+])
+const UPSTREAM_400_STATE_REF_RE =
+  /previous_response_id[^.\n]{0,60}(?:not found|invalid|expired)|item with id [^\s]+ not found|response [`'"]?resp_[^`'"]+['"`]? not found|conversation (?:id )?[^.\n]{0,60}not found|thread (?:id )?[^.\n]{0,60}not found/i
+const UPSTREAM_400_BETA_EXTRA_INPUT_RE =
+  /(?:^|[\s"'`:,{(])(?:body\.)?(?:safeguards|speed|thread(?:_id)?|diagnostics|fallbacks|fallback_credit_token|context_management|mcp_servers)(?:\.\d+)?[`'"]?\s*:\s*extra inputs are not permitted\b/i
+const UPSTREAM_400_BETA_OR_HEADER_RE =
+  /anthropic-beta|unexpected value\(s\)[^.\n]{0,80}beta|invalid beta|beta header|(?:does not support|unsupported)[^.\n]{0,60}\b(?:temperature|top_p|top_k)\b|`?(?:temperature|top_p|top_k)`?\s+(?:is|are|may only be)\s+(?:deprecated|not supported|set to)/i
+
+function makeUpstream400Verdict(category, status = 400) {
+  const key = Object.hasOwn(UPSTREAM_400_CATEGORIES, category) ? category : 'unknown'
+  const meta = UPSTREAM_400_CATEGORIES[key]
+  return {
+    status,
+    category: key,
+    group: meta.group,
+    blockSession: meta.blockSession,
+    skipReason: meta.blockSession ? '' : key,
+    reason: meta.blockSession ? upstream400ReasonFor(key) : '',
+    label: meta.label,
+  }
+}
+
+/**
+ * Classify a real upstream HTTP 400 response and decide whether the caller session
+ * must be blocked for 10 minutes (`blockSession: true`) or cleaned/skipped (`false`).
+ * Returns `null` when `result` is not a real upstream HTTP 400.
+ */
+export function classifyUpstream400(result, { phrases = [], classifier = null } = {}) {
+  if (
+    !result ||
+    result.ok === true ||
+    result.upstreamExecutions === 0 ||
+    result.transportError === true ||
+    result.via === 'kernel-preflight'
+  ) {
+    return null
+  }
+  const status = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status) || 0
+  if (status !== 400) return null
+  if (classifier?.purpose === 'auto_mode_classifier') return makeUpstream400Verdict('auto_mode_classifier', status)
+  if (result.credential_ensure_failed === true) return makeUpstream400Verdict('auth_credential', status)
+
+  const error = result?.body?.error
+  const codes = [
+    error?.code,
+    error?.upstream_code,
+    error?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.type,
+    result?.code,
+    result?.error_code,
+  ]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .map((v) => v.trim().toLowerCase())
+  const text = [
+    error?.type,
+    error?.code,
+    error?.upstream_code,
+    result?.upstreamError?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.message,
+    error?.message,
+    result?.body?.message,
+    typeof result?.body === 'string' ? result.body : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+
+  // 1. Non-session exclusions (cleaned out so account/billing/credential/gateway issues never lock user sessions).
+  if (codes.some((code) => UPSTREAM_400_GATEWAY_LOCAL_CODES.has(code) || UPSTREAM_400_LICENSE_CODE_RE.test(code))) {
+    return makeUpstream400Verdict('gateway_local', status)
+  }
+  if (AUTH_ACCOUNT_BAN_RE.test(text) || UPSTREAM_400_ACCOUNT_DISABLED_RE.test(text)) {
+    return makeUpstream400Verdict('account_disabled', status)
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_AUTH_CREDENTIAL_CODES.has(code)) ||
+    UPSTREAM_400_AUTH_CREDENTIAL_RE.test(text)
+  ) {
+    return makeUpstream400Verdict('auth_credential', status)
+  }
+  // Check third-party extra-usage rejection BEFORE account billing_credit because its wording mentions "extra usage".
+  if (isThirdPartyClientMessage(text)) {
+    return makeUpstream400Verdict('third_party_client', status)
+  }
+  if (codes.some((code) => UPSTREAM_400_BILLING_CREDIT_CODES.has(code)) || UPSTREAM_400_BILLING_CREDIT_RE.test(text)) {
+    return makeUpstream400Verdict('billing_credit', status)
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_MODEL_UNAVAILABLE_CODES.has(code)) ||
+    UPSTREAM_400_MODEL_UNAVAILABLE_RE.test(text)
+  ) {
+    return makeUpstream400Verdict('model_unavailable', status)
+  }
+
+  // 2. Session-poisoned / deterministic loop 400 categories (block session for 10m).
+  if (upstreamRiskReason(result, phrases)) {
+    return makeUpstream400Verdict('policy_refusal', status)
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_CONTEXT_TOO_LONG_CODES.has(code)) ||
+    UPSTREAM_400_CONTEXT_TOO_LONG_RE.test(text)
+  ) {
+    return makeUpstream400Verdict('context_too_long', status)
+  }
+  if (UPSTREAM_400_TOOL_PAIR_RE.test(text)) {
+    return makeUpstream400Verdict('tool_pair_broken', status)
+  }
+  if (codes.some((code) => UPSTREAM_400_THINKING_CODES.has(code)) || UPSTREAM_400_THINKING_RE.test(text)) {
+    return makeUpstream400Verdict('thinking_history_broken', status)
+  }
+  if (UPSTREAM_400_SEARCH_OR_CACHE_RE.test(text)) {
+    return makeUpstream400Verdict('search_or_cache_invalid', status)
+  }
+  if (codes.some((code) => UPSTREAM_400_MEDIA_CODES.has(code)) || UPSTREAM_400_MEDIA_RE.test(text)) {
+    return makeUpstream400Verdict('media_invalid', status)
+  }
+  if (
+    codes.some((code) => UPSTREAM_400_MESSAGE_STRUCTURE_CODES.has(code)) ||
+    UPSTREAM_400_MESSAGE_STRUCTURE_RE.test(text)
+  ) {
+    return makeUpstream400Verdict('message_structure_invalid', status)
+  }
+  if (UPSTREAM_400_BETA_EXTRA_INPUT_RE.test(text)) {
+    return makeUpstream400Verdict('beta_or_header_invalid', status)
+  }
+  if (codes.some((code) => UPSTREAM_400_TOOL_SCHEMA_CODES.has(code)) || UPSTREAM_400_TOOL_SCHEMA_RE.test(text)) {
+    return makeUpstream400Verdict('tool_schema_invalid', status)
+  }
+  if (codes.some((code) => UPSTREAM_400_STATE_REF_CODES.has(code)) || UPSTREAM_400_STATE_REF_RE.test(text)) {
+    return makeUpstream400Verdict('state_reference_invalid', status)
+  }
+  if (UPSTREAM_400_BETA_OR_HEADER_RE.test(text)) {
+    return makeUpstream400Verdict('beta_or_header_invalid', status)
+  }
+  return makeUpstream400Verdict('unknown', status)
+}
+
+/**
+ * Orthogonal post-hop error classifier so risk feedback never confuses protocol
+ * 400s, third-party billing rejections, or auth bans with content refusals.
+ */
+export function classifyUpstreamError(result, phrases = []) {
+  const status = Number(result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status) || 0
+  const error = result?.body?.error
+  const text = [
+    error?.type,
+    error?.code,
+    error?.upstream_code,
+    result?.upstreamError?.type,
+    result?.upstreamError?.code,
+    result?.upstreamError?.message,
+    error?.message,
+    result?.body?.message,
+    typeof result?.body === 'string' ? result.body : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  if (isThirdPartyClientMessage(text)) return { bucket: 'third_party', reason: '', status }
+  const reason = upstreamRiskReason(result, phrases)
+  if (reason) return { bucket: 'policy', reason, status }
+  if ((status === 401 || status === 403) && AUTH_ACCOUNT_BAN_RE.test(text)) {
+    return { bucket: 'auth_suspect', reason: 'upstream:auth_ban_suspect', status }
+  }
+  if (status === 400 || status === 409 || status === 410) {
+    return { bucket: 'protocol', reason: '', status }
+  }
+  return { bucket: 'other', reason: '', status }
+}
+
+function renderSessionBlockTemplate(template, { u400Label = '', expiresAt = '', punishment = {} } = {}) {
+  const categorySuffix = u400Label ? `（${u400Label}）` : ''
+  const expiresSuffix = expiresAt ? `（至 ${expiresAt}）` : ''
+  const expiresSuffixEn = expiresAt ? ` until ${expiresAt}` : ''
+  const target = punishment.sessionBlocked
+    ? punishment.deviceBlocked
+      ? ['已封禁当前会话和设备', 'Both the session and device have been blocked']
+      : ['已封锁当前会话', 'The session has been blocked']
+    : punishment.deviceBlocked
+      ? ['已封禁当前设备', 'The device has been blocked']
+      : ['本次请求已拒绝', 'The request has been rejected']
+  return String(template || '')
+    .replaceAll('{category_suffix}', categorySuffix)
+    .replaceAll('{expires_suffix}', expiresSuffix)
+    .replaceAll('{expires_suffix_en}', expiresSuffixEn)
+    .replaceAll('{punishment}', target[0])
+    .replaceAll('{punishment_en}', target[1])
+}
+
+export function sessionBlockCopyScenario(reason = '') {
+  const ban = String(reason || '').trim()
+  if (ban === 'upstream:flagged_session') return 'flagged_session'
+  if (ban === 'upstream:api_error_refusal') return 'api_error_refusal'
+  if (ban === 'upstream:unable_to_respond') return 'unable_to_respond'
+  if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') return 'unable_to_respond'
+  if (isUpstream400Reason(ban)) {
+    return upstream400CategoryFromReason(ban) === 'third_party_client' ? 'third_party_client' : 'upstream_400'
+  }
+  return 'jev_session'
+}
+
+/**
+ * Resolve the client-facing copy for a blocked session (or commercial 400 notice).
+ *
+ * - Commercial 400 notice OFF (default): returns gentle per-reason text for upstream
+ *   triggers (flagged_session / api_error_refusal / unable_to_respond / upstream_400)
+ *   while preserving existing JEV permanent-session wording.
+ * - Commercial 400 notice ON: returns the selected preset's tailored copy for the
+ *   matching scenario.
+ */
+export function resolveSessionBlockCopy({
+  reason = '',
+  expiresAt = '',
+  policy = null,
+  punishment = { sessionBlocked: true },
+} = {}) {
+  const ban = String(reason || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+  const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
+  const u400Label = u400Category && u400Category !== 'unknown' ? upstream400CategoryLabel(u400Category) : ''
+  const scenario = sessionBlockCopyScenario(ban)
+  const commercialEnabled = policy?.risk_audit?.commercial_400_notice_enabled === true
+
+  if (commercialEnabled) {
+    const presetId =
+      normalizeSessionBlockCopyPreset(policy?.risk_audit?.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET
+    const preset = SESSION_BLOCK_COPY_PRESET_MAP.get(presetId) || SESSION_BLOCK_COPY_TEMPLATES[0]
+    const template = preset.messages[scenario] || preset.messages.jev_session
+    return {
+      message: renderSessionBlockTemplate(template, { u400Label, expiresAt, punishment }),
+      scenario,
+      presetId: preset.id,
+      u400Category,
+    }
+  }
+
+  if (ban === 'upstream:flagged_session') {
+    return {
+      message: '此会话已被 Anthropic 标记，请勿继续使用，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:api_error_refusal') {
+    return {
+      message: renderSessionBlockTemplate('此会话触发违规拒答（API Error Refusal），{punishment}，请停止重试。', {
+        punishment,
+      }),
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:unable_to_respond') {
+    return {
+      message: '此会话触发上游策略违规（Unable to Respond），已封锁当前会话，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (ban === 'upstream:usage_policy' || ban === 'upstream_refusal' || ban === 'refusal') {
+    return {
+      message: expiresAt
+        ? `此会话触发上游使用政策限制，已临时封锁至 ${expiresAt}，请开启新会话或稍后再试。`
+        : '此会话触发上游使用政策限制，已封锁当前会话，请开启新会话。',
+      scenario,
+      presetId: '',
+      u400Category,
+    }
+  }
+  if (isUpstream400Reason(ban)) {
+    const message = expiresAt
+      ? u400Label
+        ? `此会话因上游 400 错误（${u400Label}）已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+        : `此会话因上游 400 错误已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+      : u400Label
+        ? `此会话因上游 400 错误（${u400Label}）已被封锁，请开启新会话。`
+        : '此会话因上游 400 错误已被封锁，请开启新会话。'
+    return { message, scenario, presetId: '', u400Category }
+  }
+  const message = expiresAt
+    ? `此会话已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
+    : '此会话已封禁，请勿继续使用此会话。'
+  return { message, scenario, presetId: '', u400Category }
+}
+
+function refusalBlockSuffix(match, policy = null) {
   if (!match || typeof match !== 'object') return null
   if (match.kind === 'device') {
     const ban = String(match.row?.reason || '')
@@ -238,16 +987,29 @@ function refusalBlockSuffix(match) {
     const expiresAt = match.row?.expires_at
     const session = match.row?.subject_kind === 'session'
     if (session || expiresAt || (match.row?.identity_value && match.row.identity_value !== match.row.device_id)) {
+      if (session) {
+        const resolved = resolveSessionBlockCopy({ reason: ban, expiresAt, policy })
+        return {
+          message: resolved.message,
+          standalone: true,
+          details: {
+            reason: 'session',
+            ban_reason: ban,
+            session_block_scenario: resolved.scenario,
+            ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+            ...(resolved.u400Category ? { upstream_400_category: resolved.u400Category } : {}),
+            ...(expiresAt ? { expires_at: expiresAt } : {}),
+          },
+        }
+      }
+      const u400Category = isUpstream400Reason(ban) ? upstream400CategoryFromReason(ban) : ''
       return {
-        message: session
-          ? '此会话已封禁，请勿继续使用此会话。'
-          : expiresAt
-            ? `此设备已封禁至 ${expiresAt}。`
-            : '此设备已永久封禁。',
+        message: expiresAt ? `此设备已封禁至 ${expiresAt}。` : '此设备已永久封禁。',
         standalone: true,
         details: {
-          reason: session ? 'session' : 'device',
+          reason: 'device',
           ban_reason: ban,
+          ...(u400Category ? { upstream_400_category: u400Category } : {}),
           ...(expiresAt ? { expires_at: expiresAt } : {}),
         },
       }
@@ -258,9 +1020,28 @@ function refusalBlockSuffix(match) {
     }
   }
   if (match.kind === 'session') {
+    const ban = String(match.row?.reason || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
+    const jevBlocked = ban.startsWith('jev:')
+    if (jevBlocked && policy?.risk_audit?.commercial_400_notice_enabled !== true) {
+      return {
+        message: '此会话已封禁，请开启新会话。',
+        standalone: true,
+        details: { reason: 'session', ban_reason: ban },
+      }
+    }
+    const resolved = resolveSessionBlockCopy({ reason: ban || 'upstream_refusal', policy })
     return {
-      message: ' 这个会话此前被上游拒答，已永久停止转发；请开启新会话。',
-      details: { reason: 'session' },
+      message: resolved.message,
+      standalone: true,
+      details: {
+        reason: 'session',
+        ...(ban ? { ban_reason: ban } : {}),
+        session_block_scenario: resolved.scenario,
+        ...(resolved.presetId ? { copy_preset: resolved.presetId } : {}),
+      },
     }
   }
   if (match.kind === 'similar') {
@@ -283,11 +1064,13 @@ function refusalBlockSuffix(match) {
 }
 
 /** Original sentence stays; a match only appends why this call was blocked. */
-export function refusalGuardError(requestId, match) {
-  const extra = refusalBlockSuffix(match)
+export function refusalGuardError(requestId, match, policy = null) {
+  const extra = refusalBlockSuffix(match, policy)
+  const blockedBy =
+    match?.kind === 'device' && match?.row?.subject_kind === 'session' ? 'session' : match?.kind || 'exact'
   return makeRefusalGuardError({
     requestId,
-    blockedBy: match?.kind || 'exact',
+    blockedBy,
     sourceRequestId: match?.row?.source_request_id,
     message: extra?.standalone ? extra.message : REFUSAL_GUARD_MESSAGE + (extra?.message || ''),
     details: extra?.details,
@@ -296,6 +1079,20 @@ export function refusalGuardError(requestId, match) {
 
 const DEVICE_ID_MIN = 8
 const DEVICE_ID_MAX = 200
+
+function headerValueOf(headers, name) {
+  if (!headers || typeof headers !== 'object') return ''
+  if (Object.hasOwn(headers, name) && headers[name] != null) {
+    const raw = headers[name]
+    return Array.isArray(raw) ? String(raw[0] ?? '') : String(raw)
+  }
+  const want = String(name).toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() !== want || v == null) continue
+    return Array.isArray(v) ? String(v[0] ?? '') : String(v)
+  }
+  return ''
+}
 
 /** Inbound client device. Never the slot's rewritten outbound id, and never IP/UA/API key. */
 export function inboundRefusalDeviceId({ inbound, body, headers } = {}) {
@@ -315,27 +1112,63 @@ export function refusalAuditIdentity({ inbound, body = inbound, headers = {}, pr
     [
       ...decoded.map((value) => value?.device_id),
       ...sources.flatMap((source) => [source?.device_id, source?.deviceId]),
-      headers['x-kin-device-id'],
+      headerValueOf(headers, 'x-kin-device-id'),
     ],
     DEVICE_ID_MIN,
   )
   const machine = first(
     [
       ...sources.flatMap((source) => [source?.machine_id, source?.machineId, source?.meachine_id]),
-      headers['x-kin-machine-id'],
-      headers['x-machine-id'],
+      headerValueOf(headers, 'x-kin-machine-id'),
+      headerValueOf(headers, 'x-machine-id'),
     ],
     DEVICE_ID_MIN,
   )
+  const agentRoot = claudeCodeAgentRootSession({ inbound: inbound || {}, body: body || {}, headers: headers || {} })
   const sessionId = first([
+    agentRoot,
     ...decoded.map((value) => value?.session_id),
-    ...sources.flatMap((source) => [source?.session_id, source?.sessionId, source?.session]),
-    headers['x-claude-code-session-id'],
-    headers['x-session-id'],
-    headers['session-id'],
-    headers.session_id,
+    ...sources.flatMap((source) => [
+      source?.session_id,
+      source?.sessionId,
+      source?.session,
+      source?.conversation_id,
+      source?.conversationId,
+      source?.thread_id,
+      source?.prompt_cache_key,
+    ]),
+    headerValueOf(headers, 'x-claude-code-session-id'),
+    headerValueOf(headers, 'x-session-id'),
+    headerValueOf(headers, 'x-conversation-id'),
+    headerValueOf(headers, 'x-opencode-session'),
+    headerValueOf(headers, 'x-opencode-session-id'),
+    headerValueOf(headers, 'session-id'),
+    headerValueOf(headers, 'session_id'),
+    headerValueOf(headers, 'thread-id'),
   ])
   return { deviceId: device || machine, machineId: machine, sessionId, principal }
+}
+
+/**
+ * SSOT audit identity shared by pre-dispatch enforcement and post-hop recording.
+ * Preserves an explicit caller-supplied identity while normalizing any root
+ * session from inbound/body/headers (including Claude Code sub-agents and Codex
+ * conversation/cache keys).
+ */
+export function resolveAuditSessionIdentity({
+  inbound,
+  body = inbound,
+  headers = {},
+  identity = null,
+  principal = '',
+} = {}) {
+  const base = identity || refusalAuditIdentity({ inbound, body, headers, principal })
+  const extracted =
+    refusalSessionId({ inbound, body, headers }) ||
+    refusalAuditIdentity({ inbound, body, headers, principal: base?.principal || principal }).sessionId
+  const rootSessionId = extracted || base?.sessionId || ''
+  if (!base) return { deviceId: '', machineId: '', sessionId: rootSessionId, principal }
+  return rootSessionId && rootSessionId !== base.sessionId ? { ...base, sessionId: rootSessionId } : base
 }
 
 export function riskPrincipal(req) {
@@ -403,10 +1236,10 @@ function validateRiskPolicy(policy) {
         !Number.isInteger(minutes) ||
         minutes < 0 ||
         minutes > 525600 ||
-        (index < steps.length - 1 && (minutes === 0 || (index > 0 && minutes <= steps[index - 1]))),
+        (index < steps.length - 1 && (minutes === 0 || (index > 0 && minutes < steps[index - 1]))),
     )
   ) {
-    problems.push('封禁阶梯必须为递增的整数分钟，末项为 0（永久），最多十级')
+    problems.push('封禁阶梯必须为非递减的整数分钟，末项为 0（永久），最多十级')
   }
   if (
     !Array.isArray(policy.blocked_tools) ||
@@ -437,9 +1270,9 @@ function validateRiskPolicy(policy) {
   }
   if (
     typeof policy.downgrade_pool !== 'string' ||
-    (policy.downgrade_pool && !/^pool_[a-f0-9]{8}$/.test(policy.downgrade_pool))
+    (policy.downgrade_pool && !/^[\w.:-]{1,120}$/.test(policy.downgrade_pool))
   ) {
-    problems.push('降级账号池 ID 不正确')
+    problems.push('降级分组池 ID 不正确')
   }
   for (const key of ['downgrade_endpoint', 'downgrade_model']) {
     if (typeof policy[key] !== 'string' || !/^[\w.:[\]+/-]{0,120}$/.test(policy[key])) problems.push(`${key} 不正确`)
@@ -449,6 +1282,15 @@ function validateRiskPolicy(policy) {
     policy.model_margin > policy.route_margin
   )
     problems.push('降级分差须在 0～1，模型分差不能大于分组分差')
+  if (policy.commercial_400_notice_enabled !== undefined && typeof policy.commercial_400_notice_enabled !== 'boolean') {
+    problems.push('commercial_400_notice_enabled 必须是布尔')
+  }
+  if (
+    policy.commercial_400_preset !== undefined &&
+    normalizeSessionBlockCopyPreset(policy.commercial_400_preset) == null
+  ) {
+    problems.push('commercial_400_preset 必须是内置文案预设之一')
+  }
   return problems
 }
 
@@ -487,7 +1329,14 @@ export function applyRefusalGuardPatch(settings, body = {}) {
   if (Object.hasOwn(body, 'similarity')) {
     settings.set(REFUSAL_SIMILARITY_VALUE_SETTING, normalizeRefusalSimilarity(body.similarity))
   }
-  if (risk) settings.set(RISK_AUDIT_SETTING, risk)
+  if (risk) {
+    settings.set(RISK_AUDIT_SETTING, {
+      ...risk,
+      commercial_400_notice_enabled: risk.commercial_400_notice_enabled === true,
+      commercial_400_preset:
+        normalizeSessionBlockCopyPreset(risk.commercial_400_preset) || DEFAULT_COMMERCIAL_400_PRESET,
+    })
+  }
   return { ok: true }
 }
 

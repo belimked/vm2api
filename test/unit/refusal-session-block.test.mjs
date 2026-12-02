@@ -1,18 +1,45 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { closeCacheRuntime, initCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { RefusalDeviceBlocksRepo } from '../../src/lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from '../../src/lib/db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../../src/lib/db/repos/refusal-session-blocks-repo.mjs'
+import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import {
+  DEFAULT_COMMERCIAL_400_PRESET,
   REFUSAL_SESSION_BLOCK_SETTING,
+  SESSION_BLOCK_COPY_PRESETS,
+  SESSION_BLOCK_COPY_SCENARIOS,
+  UPSTREAM_400_CATEGORIES,
+  UPSTREAM_400_SESSION_BLOCK_MS,
+  UPSTREAM_400_SESSION_REASON,
   applyRefusalGuardPatch,
+  classifyUpstream400,
   matchRefusalSession,
+  refusalGuardError,
   refusalGuardPolicy,
   refusalSessionId,
+  resolveSessionBlockCopy,
+  upstream400CategoryFromReason,
+  upstream400ReasonFor,
+  upstreamRiskReason,
 } from '../../src/lib/core/refusal-guard.mjs'
-import { commitProtocolBlock, evaluateProtocolIntercept } from '../../src/lib/protocol/intercept-gate.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import {
+  commitProtocolBlock,
+  evaluateProtocolIntercept,
+  observeUpstreamRisk,
+  recordUpstream400SessionBlock,
+  runProtocolIntercept,
+  upstreamRiskClientError,
+} from '../../src/lib/protocol/intercept-gate.mjs'
 
 const SESSION = '2a3dcf96-1acf-47e6-b905-6ad739f8a010'
 
@@ -165,8 +192,1392 @@ test('an auto-mode classifier refusal stays on that request; the conversation it
     assert.deepEqual(refusalSessionBlockDecision(reason, classifier), { block: false, skipped: 'auto_mode_classifier' })
     assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: true })
   }
-  for (const reason of ['', 'upstream:billing_refusal', 'upstream:configured_policy']) {
+  for (const reason of ['', 'upstream:configured_policy']) {
     assert.deepEqual(refusalSessionBlockDecision(reason, classifier), { block: false })
     assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: false })
   }
+})
+
+test('any upstream HTTP 400 blocks only that session for 10m, counts intercepted hits, isolates tenants/devices, and expires cleanly', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const start = Date.parse('2026-11-28T10:00:00.000Z')
+    const headers = { 'x-claude-code-session-id': SESSION, 'x-machine-id': 'dev-400-1' }
+    const inbound = req('turn causing upstream 400')
+    const policyOff = { enabled: false, device_block_enabled: false, session_block_enabled: true }
+    const identity = { deviceId: 'dev-400-1', sessionId: '', principal: 'user:tenant-a' }
+
+    const logBag = {}
+    const reason = observeUpstreamRisk({
+      inbound,
+      body: inbound,
+      headers,
+      identity,
+      result: { status: 400, body: { error: { type: 'invalid_request_error', message: 'invalid tool_use_id' } } },
+      logBag,
+      requestId: 'req-400-1',
+      policy: policyOff,
+      devices,
+      now: start,
+    })
+    assert.equal(reason, '')
+    assert.equal(logBag.audit_upstream_400, true)
+    assert.equal(logBag.error_details.punishment, 'session_10m_400')
+
+    const stored = devices.findBan({ ...identity, sessionId: SESSION }, start)
+    assert.ok(stored)
+    assert.equal(stored.subject_kind, 'session')
+    assert.equal(stored.reason, upstream400ReasonFor('tool_pair_broken'))
+    assert.equal(stored.violations, 1)
+    assert.equal(stored.hit_count, 0)
+    assert.equal(stored.expires_at, new Date(start + UPSTREAM_400_SESSION_BLOCK_MS).toISOString())
+    assert.equal(logBag.error_details.upstream_400_category, 'tool_pair_broken')
+    assert.equal(logBag.error_details.upstream_400_action, 'session_10m')
+
+    // Subsequent retries (including sub-agent hops) are blocked even with refusal guard / device block disabled,
+    // and each intercepted attempt increments hit_count.
+    const d1 = await runProtocolIntercept({
+      inbound: req('client retry #1'),
+      body: req('client retry #1'),
+      headers,
+      identity,
+      policy: policyOff,
+      devices,
+      requestId: 'req-400-2',
+      now: start + 5_000,
+    })
+    assert.equal(d1.action, 'block')
+    assert.equal(d1.final_state, 'refusal_session')
+    assert.equal(d1.error.status, 400)
+    assert.equal(d1.error.body.error.code, 'refusal_guard')
+    assert.equal(d1.error.body.error.details.blocked_by, 'session')
+    assert.equal(d1.error.body.error.details.upstream_400_category, 'tool_pair_broken')
+    assert.match(d1.error.body.error.message, /工具调用历史配对损坏/)
+    assert.equal(d1.error.body.error.details.retryable, false)
+    assert.equal(d1.error.body.error.details.expires_at, stored.expires_at)
+    assert.equal(devices.get(stored.device_id).hit_count, 1)
+
+    const dSub = await runProtocolIntercept({
+      inbound: req('sub-agent retry #2'),
+      body: req('sub-agent retry #2'),
+      headers: { ...headers, 'x-claude-code-agent-id': 'agent-sub-9' },
+      identity,
+      policy: policyOff,
+      devices,
+      requestId: 'req-400-3',
+      now: start + UPSTREAM_400_SESSION_BLOCK_MS - 1,
+    })
+    assert.equal(dSub.action, 'block')
+    assert.equal(dSub.final_state, 'refusal_session')
+    assert.equal(devices.get(stored.device_id).hit_count, 2)
+
+    // Same device with a different session passes; different tenant with the same session passes.
+    const otherSession = await runProtocolIntercept({
+      inbound: req('fresh session'),
+      body: req('fresh session'),
+      headers: { 'x-claude-code-session-id': 'ffffffff-1111-4222-8333-444444444444', 'x-machine-id': 'dev-400-1' },
+      identity,
+      policy: policyOff,
+      devices,
+      requestId: 'req-other-sess',
+      now: start + 10_000,
+    })
+    assert.equal(otherSession.action, 'pass')
+
+    const otherTenant = await runProtocolIntercept({
+      inbound: req('same session on other tenant'),
+      body: req('same session on other tenant'),
+      headers,
+      identity: { deviceId: 'dev-400-1', sessionId: '', principal: 'user:tenant-b' },
+      policy: policyOff,
+      devices,
+      requestId: 'req-other-tenant',
+      now: start + 10_000,
+    })
+    assert.equal(otherTenant.action, 'pass')
+
+    // Disabling session_block_enabled lets the session pass.
+    const disabled = await runProtocolIntercept({
+      inbound: req('session block off'),
+      body: req('session block off'),
+      headers,
+      identity,
+      policy: { enabled: false, device_block_enabled: false, session_block_enabled: false },
+      devices,
+      requestId: 'req-disabled',
+      now: start + 10_000,
+    })
+    assert.equal(disabled.action, 'pass')
+
+    // At exactly +10m, the temporary block expires automatically.
+    const afterExpiry = await runProtocolIntercept({
+      inbound: req('after 10m'),
+      body: req('after 10m'),
+      headers,
+      identity,
+      policy: policyOff,
+      devices,
+      requestId: 'req-after-expiry',
+      now: start + UPSTREAM_400_SESSION_BLOCK_MS,
+    })
+    assert.equal(afterExpiry.action, 'pass')
+
+    // Another upstream 400 after expiry re-blocks for 10m and increments violations (1 -> 2), keeping hit_count.
+    const reblocked = recordUpstream400SessionBlock({
+      inbound,
+      body: inbound,
+      headers,
+      identity,
+      result: { status: 400, body: { error: { message: 'another bad request' } } },
+      policy: policyOff,
+      devices,
+      requestId: 'req-400-again',
+      now: start + UPSTREAM_400_SESSION_BLOCK_MS + 1_000,
+    })
+    assert.equal(reblocked.violations, 2)
+    assert.equal(reblocked.hit_count, 2)
+    assert.equal(
+      reblocked.expires_at,
+      new Date(start + UPSTREAM_400_SESSION_BLOCK_MS + 1_000 + UPSTREAM_400_SESSION_BLOCK_MS).toISOString(),
+    )
+  })
+})
+
+test('upstream 400 session block handles Codex prompt_cache_key, skips non-upstream/classifier cases, and never downgrades permanent bans', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const start = Date.parse('2026-11-28T11:00:00.000Z')
+    const codexBody = {
+      model: 'gpt-5.4',
+      prompt_cache_key: 'codex-cache-session-001',
+      input: [{ role: 'user', content: 'hi' }],
+    }
+    const policy = { enabled: false, session_block_enabled: true }
+    const principalIdentity = { principal: 'user:codex' }
+
+    // Non-upstream / skipped cases must NOT create a block.
+    assert.equal(
+      recordUpstream400SessionBlock({
+        inbound: codexBody,
+        identity: principalIdentity,
+        result: { status: 400, upstreamExecutions: 0 },
+        policy,
+        devices,
+        now: start,
+      }),
+      null,
+    )
+    assert.equal(
+      recordUpstream400SessionBlock({
+        inbound: codexBody,
+        identity: principalIdentity,
+        result: { status: 400, transportError: true },
+        policy,
+        devices,
+        now: start,
+      }),
+      null,
+    )
+    assert.equal(
+      recordUpstream400SessionBlock({
+        inbound: codexBody,
+        identity: principalIdentity,
+        result: { status: 400, via: 'kernel-preflight' },
+        policy,
+        devices,
+        now: start,
+      }),
+      null,
+    )
+    assert.equal(
+      recordUpstream400SessionBlock({
+        inbound: codexBody,
+        identity: principalIdentity,
+        result: { status: 400 },
+        classifier: { purpose: 'auto_mode_classifier' },
+        policy,
+        devices,
+        now: start,
+      }),
+      null,
+    )
+    assert.equal(devices.count(), 0)
+
+    // Real upstream 400 on Codex blocks via prompt_cache_key.
+    const ban = recordUpstream400SessionBlock({
+      inbound: codexBody,
+      identity: principalIdentity,
+      result: { ok: false, status: 400, body: { error: { code: 'invalid_request_error', message: 'bad schema' } } },
+      policy,
+      devices,
+      requestId: 'codex-400-1',
+      now: start,
+    })
+    assert.equal(ban.subject_kind, 'session')
+    assert.equal(ban.session_id, 'codex-cache-session-001')
+
+    const blocked = await runProtocolIntercept({
+      inbound: codexBody,
+      body: codexBody,
+      identity: principalIdentity,
+      policy,
+      devices,
+      requestId: 'codex-400-2',
+      now: start + 1_000,
+    })
+    assert.equal(blocked.action, 'block')
+    assert.equal(blocked.final_state, 'refusal_session')
+    assert.equal(devices.get(ban.device_id).hit_count, 1)
+
+    // Permanent session ban must never be downgraded to a 10m cooldown by a subsequent 400.
+    const permIdentity = { deviceId: 'dev-perm', sessionId: 'perm-session-001', principal: 'user:perm' }
+    devices.recordViolation(permIdentity, {
+      requestId: 'perm-1',
+      reason: 'jev:usage_policy',
+      steps: [10, 60, 0],
+      now: start,
+    })
+    const before = devices.findBan(permIdentity, start)
+    assert.equal(before.subject_kind, 'session')
+    assert.equal(before.expires_at, null)
+
+    const after = recordUpstream400SessionBlock({
+      inbound: req('follow-up 400'),
+      identity: permIdentity,
+      result: { ok: false, status: 400, body: { error: { message: 'bad request' } } },
+      policy,
+      devices,
+      requestId: 'perm-400',
+      now: start + 2_000,
+    })
+    assert.equal(after.expires_at, null)
+    assert.equal(after.reason, 'jev:usage_policy')
+  })
+})
+
+function makeMockRes() {
+  const res = new EventEmitter()
+  res.headers = {}
+  res.statusCode = 200
+  res.body = null
+  res.headersSent = false
+  res.writableEnded = false
+  res.destroyed = false
+  res.closed = false
+  res.setHeader = (k, v) => {
+    res.headers[String(k).toLowerCase()] = v
+  }
+  res.writeHead = (status, headers = {}) => {
+    res.statusCode = status
+    res.headersSent = true
+    for (const [k, v] of Object.entries(headers)) res.headers[String(k).toLowerCase()] = v
+  }
+  res.write = () => {
+    res.headersSent = true
+    return true
+  }
+  res.end = () => {
+    res.headersSent = true
+    res.writableEnded = true
+    res.closed = true
+    res.emit('finish')
+    res.emit('close')
+  }
+  return res
+}
+
+function respondJsonWithRetryHeader(res, status, payload) {
+  res.statusCode = status
+  res.body = payload
+  const headers = { 'content-type': 'application/json; charset=utf-8' }
+  if (payload?.error?.details?.retryable === false) headers['x-should-retry'] = 'false'
+  res.writeHead(status, headers)
+  res.end()
+  return payload
+}
+
+test('handleProtocol blocks session for 10m only on terminal upstream 400 and not when failover retry succeeds', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const settings = memorySettings({ refusal_guard_enabled: false, refusal_device_block_enabled: false })
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-proto-400-'))
+    let upstreamRuns = 0
+    let mode = 'repair_succeeds'
+
+    try {
+      const { handleProtocol } = createHandleProtocol({
+        cfg: {
+          paths: { project: projectDir },
+          limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+          rewrite: { enabled: false },
+          intercept: { rules: [] },
+          distill: null,
+        },
+        stats: { requests: 0, errors: 0, by_route: {} },
+        requestLog: { start: () => ({ request_id: `req-${upstreamRuns}`, t0: Date.now() }), finish: () => {} },
+        requireAuth: () => true,
+        readBody: async (r) => r.body,
+        json: respondJsonWithRetryHeader,
+        writeSSEHeaders: () => {},
+        getRouting: () => ({}),
+        settings,
+        refusalDevices: devices,
+        refusalSessions: sessions,
+        failoverRunner: {
+          async run({ onUpstreamRisk }) {
+            upstreamRuns += 1
+            if (mode === 'repair_succeeds') {
+              const first400 = {
+                ok: false,
+                status: 400,
+                upstreamStatus: 400,
+                body: { error: { type: 'invalid_request_error', message: 'unexpected tool_use_id' } },
+              }
+              onUpstreamRisk?.(first400)
+              const recovered = {
+                ok: true,
+                status: 200,
+                upstreamStatus: 200,
+                attemptCount: 2,
+                finalState: 'verified',
+                body: {
+                  id: 'msg_1',
+                  type: 'message',
+                  role: 'assistant',
+                  model: 'claude-sonnet-4-6',
+                  content: [{ type: 'text', text: 'ok' }],
+                  stop_reason: 'end_turn',
+                  usage: { input_tokens: 1, output_tokens: 1 },
+                },
+              }
+              onUpstreamRisk?.(recovered)
+              return recovered
+            }
+            if (mode === 'api_refusal') {
+              const refused = {
+                ok: false,
+                status: 403,
+                upstreamStatus: 403,
+                body: { error: { message: 'API Error: refusal' } },
+              }
+              onUpstreamRisk?.(refused)
+              return refused
+            }
+            const terminal400 = {
+              ok: false,
+              status: 400,
+              upstreamStatus: 400,
+              attemptCount: 1,
+              finalState: 'upstream_error',
+              body: { error: { type: 'invalid_request_error', message: 'invalid request payload' } },
+            }
+            onUpstreamRisk?.(terminal400)
+            return terminal400
+          },
+        },
+        stickyRouter: null,
+        apiKeyStore: { acquire: () => ({ ok: true }), release: () => {} },
+        accountQuota: { ingestHeaders: () => {} },
+        groupsRepo: { rateMultiplier: () => 1 },
+      })
+
+      const makeReq = (sessionId, text = 'hello') =>
+        Object.assign(new EventEmitter(), {
+          method: 'POST',
+          url: '/v1/messages',
+          headers: { 'x-claude-code-session-id': sessionId },
+          body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: text }] },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { id: 'key-proto-1', group_id: 1, group_type: 'anthropic' },
+        })
+
+      // 1. Intermediate 400 that recovers to 200 must NOT block the session.
+      const resOk1 = makeMockRes()
+      await handleProtocol(makeReq('session-recover-0001'), resOk1, 'anthropic.messages', '/v1/messages')
+      assert.equal(resOk1.statusCode, 200)
+      assert.equal(upstreamRuns, 1)
+      assert.equal(devices.count(), 0)
+
+      const resOk2 = makeMockRes()
+      await handleProtocol(makeReq('session-recover-0001', 'second turn'), resOk2, 'anthropic.messages', '/v1/messages')
+      assert.equal(resOk2.statusCode, 200)
+      assert.equal(upstreamRuns, 2)
+
+      // 2. Terminal upstream 400 blocks that session for 10m; subsequent turns never hit upstream and increment hit_count.
+      mode = 'terminal_400'
+      const resFail = makeMockRes()
+      await handleProtocol(makeReq('session-terminal-0001'), resFail, 'anthropic.messages', '/v1/messages')
+      assert.equal(resFail.statusCode, 400)
+      assert.equal(upstreamRuns, 3)
+      const ban = devices.findBan({ principal: 'key:key-proto-1', sessionId: 'session-terminal-0001' })
+      assert.ok(ban)
+      assert.equal(ban.reason, upstream400ReasonFor('unknown'))
+      assert.equal(ban.hit_count, 0)
+
+      const resBlocked1 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-terminal-0001', 'retry 1'),
+        resBlocked1,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(resBlocked1.statusCode, 400)
+      assert.equal(resBlocked1.headers['x-should-retry'], 'false')
+      assert.equal(resBlocked1.body.error.code, 'refusal_guard')
+      assert.equal(resBlocked1.body.error.details.blocked_by, 'session')
+      assert.equal(upstreamRuns, 3)
+      assert.equal(devices.get(ban.device_id).hit_count, 1)
+
+      const resBlocked2 = makeMockRes()
+      await handleProtocol(
+        makeReq('session-terminal-0001', 'retry 2'),
+        resBlocked2,
+        'anthropic.messages',
+        '/v1/messages',
+      )
+      assert.equal(resBlocked2.statusCode, 400)
+      assert.equal(upstreamRuns, 3)
+      assert.equal(devices.get(ban.device_id).hit_count, 2)
+
+      // Immediate error mapping must receive the independently persisted session penalty.
+      mode = 'api_refusal'
+      for (const sessionEnabled of [true, false]) {
+        settings.set(REFUSAL_SESSION_BLOCK_SETTING, sessionEnabled)
+        const sessionId = `session-refusal-${sessionEnabled}`
+        const response = makeMockRes()
+        await handleProtocol(makeReq(sessionId), response, 'anthropic.messages', '/v1/messages')
+        assert.equal(response.statusCode, 400)
+        assert.equal(!!sessions.get(sessionId), sessionEnabled)
+        assert.match(response.body.error.message, sessionEnabled ? /已封锁当前会话/ : /本次请求已拒绝/)
+        assert.doesNotMatch(response.body.error.message, /设备/)
+      }
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('Gemini public route blocks session for 10m on upstream 400 and intercepts subsequent requests with hit_count', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    let streamCalls = 0
+    const scheduler = {
+      async catalog() {
+        return { models: [{ id: 'gemini-4-neon', object: 'model' }], accounts: [{ id: 'env-1' }] }
+      },
+      async stream() {
+        streamCalls += 1
+        if (streamCalls === 1) {
+          const err = new Error('Invalid argument from Gemini upstream')
+          err.code = 'gemini_invalid_request'
+          err.status = 400
+          err.upstreamStatus = 400
+          throw err
+        }
+        return {
+          model: 'gemini-4-neon',
+          text: 'ok',
+          parts: [{ kind: 'text', text: 'ok' }],
+          stopReason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        }
+      },
+    }
+    const handler = createGeminiPublicHandler({
+      json: respondJsonWithRetryHeader,
+      readBody: async (r) => r.body,
+      scheduler,
+      settings: memorySettings({ refusal_guard_enabled: false, refusal_device_block_enabled: false }),
+      refusalDevices: devices,
+      refusalSessions: sessions,
+    })
+
+    const makeGemReq = (sessionId, text = 'hello') =>
+      Object.assign(new EventEmitter(), {
+        method: 'POST',
+        url: '/v1beta/models/gemini-4-neon:generateContent',
+        headers: { 'x-session-id': sessionId },
+        body: { contents: [{ role: 'user', parts: [{ text }] }] },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-gem-400', group_type: 'gemini', group_id: 1 },
+      })
+
+    const res1 = makeMockRes()
+    await handler(makeGemReq('gem-session-400-01'), res1)
+    assert.equal(res1.statusCode, 400)
+    assert.equal(streamCalls, 1)
+    const ban = devices.findBan({ principal: 'key:key-gem-400', sessionId: 'gem-session-400-01' })
+    assert.ok(ban)
+    assert.equal(ban.reason, upstream400ReasonFor('unknown'))
+    assert.equal(ban.hit_count, 0)
+
+    const res2 = makeMockRes()
+    await handler(makeGemReq('gem-session-400-01', 'retry on blocked session'), res2)
+    assert.equal(res2.statusCode, 400)
+    assert.equal(res2.headers['x-should-retry'], 'false')
+    assert.match(String(res2.body?.error?.message || ''), /上游 400 错误已临时封禁/)
+    assert.equal(streamCalls, 1)
+    assert.equal(devices.get(ban.device_id).hit_count, 1)
+
+    const resOther = makeMockRes()
+    await handler(makeGemReq('gem-session-400-02', 'different session'), resOther)
+    assert.equal(resOther.statusCode, 200)
+    assert.equal(streamCalls, 2)
+  })
+})
+
+test('classifyUpstream400 separates non-session exclusions from session-blocking categories across Claude, Codex, and Gemini', () => {
+  const mk = (message, { code, type, extra = {} } = {}) => ({
+    ok: false,
+    status: 400,
+    upstreamStatus: 400,
+    body: { error: { ...(type ? { type } : {}), ...(code ? { code } : {}), message } },
+    ...extra,
+  })
+
+  // 1. Cleaned / Excluded categories — MUST NOT block caller session.
+  const skippedCases = [
+    ['account_disabled', mk('This organization has been disabled.')],
+    ['account_disabled', mk('OAuth authentication is currently not allowed for this organization.')],
+    ['account_disabled', mk('Country, region, or territory not supported')],
+    ['auth_credential', mk('OAuth token has been revoked', { code: 'token_revoked' })],
+    ['auth_credential', mk('Invalid x-api-key provided', { type: 'authentication_error' })],
+    ['auth_credential', mk('Refresh failed', { extra: { credential_ensure_failed: true } })],
+    ['billing_credit', mk('Your credit balance is too low to access the Anthropic API.')],
+    ['billing_credit', mk('Extra usage required to access this model.')],
+    ['billing_credit', mk("You've hit your limit for this billing period.")],
+    ['model_unavailable', mk("The model 'claude-99-ghost' does not exist or you do not have access to it.")],
+    ['model_unavailable', mk('Unknown model id', { code: 'model_not_found' })],
+    ['gateway_local', mk('Kernel rejected envelope', { code: 'invalid_kernel_request' })],
+    ['gateway_local', mk('License expired', { code: 'license_expired' })],
+  ]
+  for (const [expectedCategory, result] of skippedCases) {
+    const verdict = classifyUpstream400(result)
+    assert.equal(verdict.category, expectedCategory, `expected ${expectedCategory} for ${JSON.stringify(result)}`)
+    assert.equal(verdict.blockSession, false)
+    assert.equal(verdict.group, 'skip')
+    assert.equal(verdict.reason, '')
+  }
+
+  // 2. Session-poisoned / deterministic loop categories — MUST block session for 10m.
+  const blockCases = [
+    [
+      'third_party_client',
+      mk(
+        'Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage.',
+      ),
+    ],
+    ['policy_refusal', mk('API Error: unable to respond to this request under our Usage Policy')],
+    ['context_too_long', mk('prompt is too long: 215000 tokens > 200000 maximum')],
+    ['context_too_long', mk('This model maximum context length is 128000 tokens', { code: 'context_length_exceeded' })],
+    ['context_too_long', mk('The input token count exceeds the maximum number of tokens allowed 1048576.')],
+    ['tool_pair_broken', mk('messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks')],
+    ['tool_pair_broken', mk('No tool output found for function call call_abc123')],
+    ['tool_pair_broken', mk('Please ensure that function response turn comes immediately after a function call turn.')],
+    ['thinking_history_broken', mk('Invalid signature in thinking block')],
+    ['thinking_history_broken', mk('thinking.budget_tokens must be at least 1024', { code: 'thinking_incompatible' })],
+    ['thinking_history_broken', mk('Function call is missing a thought_signature in functionCall parts')],
+    ['search_or_cache_invalid', mk('A maximum of 4 blocks with cache_control may be provided.')],
+    ['search_or_cache_invalid', mk('Invalid encrypted_content in search_result block')],
+    ['media_invalid', mk('image dimensions exceed max allowed size for many-image requests: 2000 pixels')],
+    ['media_invalid', mk('Could not process image: invalid base64 data')],
+    ['message_structure_invalid', mk('messages: roles must alternate between "user" and "assistant"')],
+    ['message_structure_invalid', mk('messages.2.content: text content blocks must be non-empty')],
+    ['message_structure_invalid', mk('Please ensure that multiturn requests alternate between user and model.')],
+    [
+      'tool_schema_invalid',
+      mk("Invalid schema for 'tools[0].parameters': Unsatisfiable schema", { code: 'invalid_json_schema' }),
+    ],
+    ['tool_schema_invalid', mk('tools.0.input_schema: extra inputs are not permitted')],
+    ['tool_schema_invalid', mk('Invalid JSON payload received. Unknown name "foo" at contents[0]')],
+    ['state_reference_invalid', mk("Item with id 'rs_123' not found", { code: 'item_not_found' })],
+    ['state_reference_invalid', mk('previous_response_id resp_abc not found')],
+    ['beta_or_header_invalid', mk('Unexpected value(s) `foo-2026` for the anthropic-beta header')],
+    ['beta_or_header_invalid', mk('`temperature` is deprecated for this model')],
+    ['unknown', mk('Some brand-new upstream 400 error wording')],
+  ]
+  for (const [expectedCategory, result] of blockCases) {
+    const verdict = classifyUpstream400(result)
+    assert.equal(verdict.category, expectedCategory, `expected ${expectedCategory} for ${JSON.stringify(result)}`)
+    assert.equal(verdict.blockSession, true)
+    assert.equal(verdict.group, 'session_block')
+    assert.equal(verdict.reason, `upstream_400:${expectedCategory}`)
+    assert.equal(upstream400CategoryFromReason(verdict.reason), expectedCategory)
+    assert.ok(UPSTREAM_400_CATEGORIES[expectedCategory].label.length > 0)
+  }
+
+  // Legacy bare 'upstream_400' reason remains backward compatible.
+  assert.equal(upstream400CategoryFromReason(UPSTREAM_400_SESSION_REASON), 'unknown')
+})
+
+test('recordUpstream400SessionBlock skips non-session 400s without banning and logs sanitized category/action details', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const start = Date.parse('2026-11-28T12:00:00.000Z')
+    const headers = { 'x-claude-code-session-id': SESSION }
+    const identity = { principal: 'user:clean' }
+    const policy = { enabled: false, session_block_enabled: true }
+
+    for (const [expectedCategory, message] of [
+      ['account_disabled', 'This organization has been disabled.'],
+      ['billing_credit', 'Your credit balance is too low to access the Anthropic API.'],
+      ['auth_credential', 'OAuth token has been revoked'],
+      ['model_unavailable', "The model 'claude-unknown' does not exist."],
+    ]) {
+      const logBag = {}
+      const ban = recordUpstream400SessionBlock({
+        inbound: req('hello'),
+        headers,
+        identity,
+        result: { ok: false, status: 400, body: { error: { message } } },
+        logBag,
+        policy,
+        devices,
+        requestId: `req-skip-${expectedCategory}`,
+        now: start,
+      })
+      assert.equal(ban, null)
+      assert.equal(devices.count(), 0)
+      assert.equal(logBag.risk_session_block_skipped, expectedCategory)
+      assert.equal(logBag.error_details.upstream_400_category, expectedCategory)
+      assert.equal(logBag.error_details.upstream_400_action, 'skipped')
+      const sanitized = sanitizeErrorDetailsForLog(logBag.error_details, { status: 400 })
+      assert.equal(sanitized.upstream_400_category, expectedCategory)
+      assert.equal(sanitized.upstream_400_action, 'skipped')
+    }
+
+    // Missing session id logs upstream_400_action = 'no_session' without failing.
+    const noSessBag = {}
+    const noSessBan = recordUpstream400SessionBlock({
+      inbound: req('hello'),
+      headers: {},
+      identity: { principal: 'user:clean' },
+      result: { ok: false, status: 400, body: { error: { message: 'prompt is too long: 210000 > 200000' } } },
+      logBag: noSessBag,
+      policy,
+      devices,
+      now: start,
+    })
+    assert.equal(noSessBan, null)
+    assert.equal(noSessBag.error_details.upstream_400_category, 'context_too_long')
+    assert.equal(noSessBag.error_details.upstream_400_action, 'no_session')
+
+    // Risk audit diagnostic fields survive log sanitization without dropping or leaking arbitrary keys.
+    const riskSanitized = sanitizeErrorDetailsForLog(
+      {
+        reason: 'jev:distill',
+        ban_skipped: 'borderline_score',
+        session_block_ms: 600_000,
+        ban_reason: 'jev:usage_policy',
+        expires_at: '2026-11-28T12:10:00.000Z',
+        tool: 'mcp__shell__exec',
+        raw_prompt: 'must-be-dropped',
+      },
+      { status: 429 },
+    )
+    assert.deepEqual(riskSanitized, {
+      reason: 'jev:distill',
+      ban_skipped: 'borderline_score',
+      session_block_ms: 600_000,
+      ban_reason: 'jev:usage_policy',
+      expires_at: '2026-11-28T12:10:00.000Z',
+      tool: 'mcp__shell__exec',
+    })
+  })
+})
+
+test('upstreamRiskReason distinguishes flagged_session, api_error_refusal, unable_to_respond, and usage_policy while blocking all four sessions', async () => {
+  const { refusalSessionBlockDecision } = await import('../../src/lib/protocol/handle-protocol.mjs')
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: { error: { type: 'api_error', message: 'This session has been flagged' } },
+    }),
+    'upstream:flagged_session',
+  )
+  assert.equal(
+    upstreamRiskReason({ status: 400, body: { error: { type: 'api_error', message: 'API Error: refusal' } } }),
+    'upstream:api_error_refusal',
+  )
+  assert.equal(upstreamRiskReason({ status: 200, body: { stop_reason: 'refusal' } }), 'upstream:api_error_refusal')
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: {
+        error: {
+          type: 'invalid_request_error',
+          message: 'Claude Code is unable to respond to this request, which appears to violate our Usage Policy',
+        },
+      },
+    }),
+    'upstream:unable_to_respond',
+  )
+  assert.equal(
+    upstreamRiskReason({
+      status: 400,
+      body: { error: { type: 'api_error', message: 'API Error: this request violates our Usage Policy' } },
+    }),
+    'upstream:usage_policy',
+  )
+
+  const classifier = { purpose: 'auto_mode_classifier' }
+  for (const reason of [
+    'upstream:flagged_session',
+    'upstream:api_error_refusal',
+    'upstream:unable_to_respond',
+    'upstream:usage_policy',
+  ]) {
+    assert.deepEqual(refusalSessionBlockDecision(reason, null), { block: true })
+    assert.deepEqual(refusalSessionBlockDecision(reason, classifier), {
+      block: false,
+      skipped: 'auto_mode_classifier',
+    })
+  }
+})
+
+test('a parameter error mentioning refusal never becomes a content violation or device strike', async () => {
+  const result = {
+    ok: false,
+    status: 400,
+    body: { error: { type: 'invalid_request_error', message: 'API Error: unsupported stop_reason value: refusal' } },
+  }
+  assert.equal(upstreamRiskReason(result), '')
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const identity = { deviceId: 'parameter-error-device', sessionId: SESSION, principal: 'user:parameter' }
+    const logBag = {}
+    let remembered = 0
+    const now = Date.parse('2026-12-01T10:00:00Z')
+    assert.equal(
+      observeUpstreamRisk({
+        inbound: req('hello'),
+        identity,
+        result,
+        logBag,
+        policy: refusalGuardPolicy(),
+        devices,
+        repo: { remember: () => remembered++ },
+        now,
+      }),
+      '',
+    )
+    assert.equal(remembered, 0)
+    assert.equal(logBag.error_details.risk_bucket, 'protocol')
+    const session = devices.findBan(identity, now)
+    assert.equal(session.subject_kind, 'session')
+    assert.equal(session.expires_at, new Date(now + UPSTREAM_400_SESSION_BLOCK_MS).toISOString())
+    assert.equal(devices.findBan({ ...identity, sessionId: '' }, now), null)
+    assert.equal(devices.findBan(identity, now + UPSTREAM_400_SESSION_BLOCK_MS), null)
+  })
+})
+
+test('API refusal copy reports only persisted penalties for every preset and skipped device punishment', async () => {
+  await withDb(async (db) => {
+    for (const preset of [null, ...SESSION_BLOCK_COPY_PRESETS.map((entry) => entry.id)]) {
+      for (const mode of [
+        'both',
+        'device_off',
+        'no_device',
+        'over_refusal',
+        'both_off',
+        'device_only',
+        'store_failed',
+      ]) {
+        const devices = new RefusalDeviceBlocksRepo(db)
+        devices.clear()
+        const policy = refusalGuardPolicy()
+        policy.device_block_enabled = mode !== 'device_off' && mode !== 'both_off'
+        policy.session_block_enabled = mode !== 'both_off' && mode !== 'device_only'
+        policy.risk_audit.commercial_400_notice_enabled = preset !== null
+        if (preset) policy.risk_audit.commercial_400_preset = preset
+        const identity = {
+          principal: 'user:penalty',
+          sessionId: SESSION,
+          deviceId: mode === 'no_device' ? '' : 'penalty-device',
+        }
+        const logBag = mode === 'over_refusal' ? { _jevPassed: true, _jevPassScores: { usage_policy: 0.99 } } : {}
+        const reason = observeUpstreamRisk({
+          inbound: req('hello'),
+          identity,
+          result: { ok: false, status: 403, body: { error: { message: 'API Error: refusal' } } },
+          logBag,
+          policy,
+          devices: mode === 'store_failed' ? { recordViolation: () => null } : devices,
+        })
+        const error = upstreamRiskClientError(reason, 'req-penalty', policy, logBag._riskPunishment)
+        const sessionBlocked = ['both', 'no_device'].includes(mode)
+        const deviceBlocked = ['both', 'device_only'].includes(mode)
+        assert.equal(!!devices.findBan({ ...identity, deviceId: '' }), sessionBlocked, `${preset}/${mode}: session`)
+        assert.equal(!!devices.findBan({ ...identity, sessionId: '' }), deviceBlocked, `${preset}/${mode}: device`)
+        assert.equal(logBag._riskPunishment.sessionBlocked, sessionBlocked)
+        assert.equal(logBag._riskPunishment.deviceBlocked, deviceBlocked)
+        if (sessionBlocked && deviceBlocked) assert.match(error.body.error.message, /已封禁当前会话和设备/)
+        else if (sessionBlocked) assert.match(error.body.error.message, /已封锁当前会话/)
+        else if (deviceBlocked) assert.match(error.body.error.message, /已封禁当前设备/)
+        else assert.match(error.body.error.message, /本次请求已拒绝/)
+        if (!deviceBlocked) assert.doesNotMatch(error.body.error.message, /设备|device/i)
+        if (!sessionBlocked)
+          assert.doesNotMatch(
+            error.body.error.message,
+            /已封(?:禁|锁).*会话|(?:Both the session and device|The session) (?:have|has) been blocked/i,
+          )
+        assert.equal(error.body.error.details.retryable, false)
+      }
+    }
+  })
+})
+
+test('blocked-session retries return gentle per-reason copy by default and switch to 5 selectable commercial-400 presets when enabled', async () => {
+  assert.equal(SESSION_BLOCK_COPY_PRESETS.length, 5)
+  for (const preset of SESSION_BLOCK_COPY_PRESETS) {
+    assert.ok(preset.id && preset.label && preset.description)
+    assert.doesNotMatch(preset.messages.api_error_refusal, /\{punishment|设备|device/i)
+    for (const scenario of SESSION_BLOCK_COPY_SCENARIOS) {
+      assert.ok(
+        typeof preset.messages[scenario.id] === 'string' && preset.messages[scenario.id].trim().length > 0,
+        `preset ${preset.id} missing scenario ${scenario.id}`,
+      )
+    }
+  }
+
+  // Commercial 400 notice defaults OFF.
+  const defaultPolicy = refusalGuardPolicy()
+  assert.equal(defaultPolicy.risk_audit.commercial_400_notice_enabled, false)
+  assert.equal(defaultPolicy.risk_audit.commercial_400_preset, DEFAULT_COMMERCIAL_400_PRESET)
+
+  // Validation via applyRefusalGuardPatch.
+  const settings = memorySettings()
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: { ...defaultPolicy.risk_audit, commercial_400_notice_enabled: 'yes' },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: { ...defaultPolicy.risk_audit, commercial_400_preset: 'nonexistent_preset' },
+    }).ok,
+    false,
+  )
+  assert.equal(
+    applyRefusalGuardPatch(settings, {
+      risk_audit: {
+        ...defaultPolicy.risk_audit,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'bilingual',
+      },
+    }).ok,
+    true,
+  )
+  const loaded = refusalGuardPolicy(settings.get)
+  assert.equal(loaded.risk_audit.commercial_400_notice_enabled, true)
+  assert.equal(loaded.risk_audit.commercial_400_preset, 'bilingual')
+
+  // Default OFF: blocked session retries return tailored gentle copy per upstream reason.
+  await withDb(async (db) => {
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const headers = { 'x-claude-code-session-id': SESSION }
+    const inbound = req('follow-up after upstream block')
+
+    const cases = [
+      ['upstream:flagged_session', /Anthropic 标记/, 'flagged_session'],
+      ['upstream:api_error_refusal', /封锁当前会话/, 'api_error_refusal'],
+      ['upstream:unable_to_respond', /封锁当前会话/, 'unable_to_respond'],
+    ]
+    for (const [reason, pattern, scenario] of cases) {
+      sessions.clear()
+      sessions.block({ sessionId: SESSION, requestId: `r-${scenario}`, reason })
+      const decision = await evaluateProtocolIntercept({
+        inbound,
+        body: inbound,
+        headers,
+        policy: defaultPolicy,
+        sessions,
+        requestId: `retry-${scenario}`,
+      })
+      assert.equal(decision.action, 'block')
+      assert.equal(decision.error.status, 400)
+      assert.match(decision.error.body.error.message, pattern)
+      assert.equal(decision.errorDetails.session_block_scenario, scenario)
+      assert.equal(decision.errorDetails.ban_reason, reason)
+      assert.deepEqual(decision.error.body.error.details, {
+        reason: 'session',
+        blocked_by: 'session',
+        retryable: false,
+      })
+      assert.doesNotMatch(decision.error.body.error.message, /设备|device/i)
+    }
+
+    // Commercial 400 notice ON with `commercial_warn` preset returns the commercial 400 warning copy.
+    const commercialPolicy = {
+      ...defaultPolicy,
+      risk_audit: {
+        ...defaultPolicy.risk_audit,
+        commercial_400_notice_enabled: true,
+        commercial_400_preset: 'commercial_warn',
+      },
+    }
+    const start = Date.parse('2026-12-01T10:00:00.000Z')
+    const identity = { deviceId: 'dev-comm-1', sessionId: SESSION, principal: 'user:comm' }
+    devices.blockSession(identity, {
+      requestId: 'req-tp-1',
+      reason: upstream400ReasonFor('third_party_client'),
+      ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+      now: start,
+    })
+    const commercialDecision = await evaluateProtocolIntercept({
+      inbound,
+      body: inbound,
+      headers,
+      identity,
+      policy: commercialPolicy,
+      devices,
+      requestId: 'req-tp-2',
+      now: start + 5_000,
+    })
+    assert.equal(commercialDecision.action, 'block')
+    assert.equal(commercialDecision.error.status, 400)
+    assert.match(commercialDecision.error.body.error.message, /我们的自动化检测系统发现您的账号有异常调用行为/)
+    assert.match(commercialDecision.error.body.error.message, /仅限 Claude Code 分组/)
+    assert.deepEqual(commercialDecision.error.body.error.details, {
+      reason: 'session',
+      upstream_400_category: 'third_party_client',
+      expires_at: new Date(start + UPSTREAM_400_SESSION_BLOCK_MS).toISOString(),
+      blocked_by: 'session',
+      retryable: false,
+    })
+    assert.equal(commercialDecision.errorDetails.ban_reason, upstream400ReasonFor('third_party_client'))
+    const sanitized = sanitizeErrorDetailsForLog(commercialDecision.errorDetails, { status: 400 })
+    assert.equal(sanitized.copy_preset, 'commercial_warn')
+    assert.equal(sanitized.session_block_scenario, 'third_party_client')
+
+    // Switching preset to `gentle` or `bilingual` updates output immediately without touching DB rows.
+    const gentleCopy = resolveSessionBlockCopy({
+      reason: 'upstream:flagged_session',
+      policy: {
+        ...defaultPolicy,
+        risk_audit: {
+          ...defaultPolicy.risk_audit,
+          commercial_400_notice_enabled: true,
+          commercial_400_preset: 'gentle',
+        },
+      },
+    })
+    assert.equal(gentleCopy.presetId, 'gentle')
+    assert.match(gentleCopy.message, /温馨提示/)
+
+    const bilingualErr = refusalGuardError(
+      'req-bi',
+      { kind: 'session', row: { reason: 'upstream:api_error_refusal' } },
+      loaded,
+    )
+    assert.match(bilingualErr.body.error.message, /API Error refusal/)
+    assert.equal(bilingualErr.errorDetails.copy_preset, 'bilingual')
+    assert.deepEqual(bilingualErr.body.error.details, { reason: 'session', blocked_by: 'session', retryable: false })
+    assert.doesNotMatch(bilingualErr.body.error.message, /设备|device/i)
+
+    // Immediate upstreamRiskClientError also honors commercial_400_notice_enabled.
+    const immediateDefault = upstreamRiskClientError('upstream:unable_to_respond', 'req-imm-1', defaultPolicy)
+    assert.match(immediateDefault.body.error.message, /Unable to Respond/)
+    const immediateCommercial = upstreamRiskClientError('upstream:flagged_session', 'req-imm-2', commercialPolicy)
+    assert.match(immediateCommercial.body.error.message, /自动化检测系统/)
+    assert.equal(immediateCommercial.errorDetails.copy_preset, 'commercial_warn')
+    assert.equal(immediateCommercial.errorDetails.ban_reason, 'upstream:flagged_session')
+    assert.equal(immediateCommercial.errorDetails.session_block_scenario, 'flagged_session')
+    assert.deepEqual(immediateCommercial.body.error.details, { blocked_by: 'upstream', retryable: false })
+  })
+})
+
+test('removeSessionByValue and clearSessions remove session rows across cache without touching device bans', async () => {
+  await closeCacheRuntime()
+  await initCacheRuntime({ redisConfig: null })
+  try {
+    await withDb(async (db) => {
+      const devices = new RefusalDeviceBlocksRepo(db)
+      const sessions = new RefusalSessionBlocksRepo(db)
+      const now = Date.now()
+      const policy = { enabled: true, device_block_enabled: true, session_block_enabled: true }
+      const headers = { 'x-claude-code-session-id': SESSION }
+      const inbound = req('follow-up after unban')
+      const sessionOnlyIdentity = { principal: 'key:dual-1', sessionId: SESSION }
+
+      // Dual-write the same session into both refusal_session_blocks and refusal_device_blocks(subject_kind='session').
+      sessions.block({ sessionId: SESSION, requestId: 'req-dual-1', reason: 'upstream:usage_policy' })
+      devices.recordViolation(sessionOnlyIdentity, {
+        requestId: 'req-dual-1',
+        reason: 'upstream:usage_policy',
+        steps: [10, 60, 0],
+        now,
+      })
+
+      // Warm L1 risk ban caches with a blocked evaluation.
+      const blocked1 = await evaluateProtocolIntercept({
+        inbound,
+        body: inbound,
+        headers,
+        identity: sessionOnlyIdentity,
+        policy,
+        devices,
+        sessions,
+        requestId: 'req-dual-2',
+        now,
+      })
+      assert.equal(blocked1.action, 'block')
+
+      // Removing only from refusal_session_blocks still leaves the session blocked in refusal_device_blocks.
+      assert.equal(sessions.remove(SESSION), true)
+      const stillBlocked = await evaluateProtocolIntercept({
+        inbound,
+        body: inbound,
+        headers,
+        identity: sessionOnlyIdentity,
+        policy,
+        devices,
+        sessions,
+        requestId: 'req-dual-3',
+        now,
+      })
+      assert.equal(stillBlocked.action, 'block')
+
+      // Calling removeSessionByValue deletes the session row and immediately invalidates the device ban cache.
+      assert.equal(devices.removeSessionByValue(SESSION), true)
+      assert.equal(devices.removeSessionByValue(SESSION), false)
+
+      const unblocked = await evaluateProtocolIntercept({
+        inbound,
+        body: inbound,
+        headers,
+        identity: sessionOnlyIdentity,
+        policy,
+        devices,
+        sessions,
+        requestId: 'req-dual-4',
+        now,
+      })
+      assert.equal(unblocked.action, 'pass')
+
+      // Device ban sharing the same session_id column must NOT be deleted by removeSessionByValue() or clearSessions().
+      const devIdentity = { principal: 'key:dual-1', deviceId: 'dev-keep-1', sessionId: 'sess-keep-dev-1' }
+      devices.recordViolation(devIdentity, {
+        requestId: 'req-dev-1',
+        reason: 'jev:usage_policy',
+        steps: [10, 60, 0],
+        now,
+      })
+      devices.blockSession(
+        { principal: 'key:dual-1', sessionId: 'sess-clear-2' },
+        { requestId: 'req-400-clear', reason: 'upstream_400:unknown', now },
+      )
+
+      assert.equal(devices.removeSessionByValue('sess-keep-dev-1'), true)
+      assert.equal(devices.findBan({ principal: 'key:dual-1', sessionId: 'sess-keep-dev-1' }, now), null)
+      const devBanAfterSingle = devices.findBan({ principal: 'key:dual-1', deviceId: 'dev-keep-1' }, now)
+      assert.ok(devBanAfterSingle)
+      assert.equal(devBanAfterSingle.subject_kind, 'device')
+      assert.equal(devBanAfterSingle.identity_value, 'dev-keep-1')
+
+      // Re-add a session ban on the same device, then clearSessions() clears only subject_kind='session' rows.
+      devices.blockSession(
+        { principal: 'key:dual-1', sessionId: 'sess-clear-1' },
+        { requestId: 'req-clear-1', reason: 'upstream_400:unknown', now },
+      )
+      assert.equal(devices.clearSessions(), 2)
+      assert.equal(devices.findBan({ principal: 'key:dual-1', sessionId: 'sess-clear-1' }, now), null)
+      assert.equal(devices.findBan({ principal: 'key:dual-1', sessionId: 'sess-clear-2' }, now), null)
+      const devBanAfterClear = devices.findBan({ principal: 'key:dual-1', deviceId: 'dev-keep-1' }, now)
+      assert.ok(devBanAfterClear)
+      assert.equal(devBanAfterClear.subject_kind, 'device')
+    })
+  } finally {
+    await closeCacheRuntime()
+  }
+})
+
+test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears caches, and PUT /api/panel/onboarding syncs scheduler', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-unban-'))
+  fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
+  await closeCacheRuntime()
+  await initCacheRuntime({ redisConfig: null })
+  const db = openDatabase({ dbPath: path.join(dir, 'kin.db') })
+  try {
+    const syncReasons = []
+    const panelHandler = createPanelHandler({
+      cfg: { paths: { root: dir, project: dir, data: dir }, port: 0, distill: null },
+      apiKeyStore: { db, snapshot: () => ({ keys: [] }) },
+      apiEndpointStore: { list: () => [], listRaw: () => [] },
+      proxyPool: { panelSnapshot: () => ({ proxies: [] }) },
+      panelUsers: { getByUsername: () => null },
+      requestLog: { hasSuccessfulRequest: () => false },
+      persistRoutingPatch: async (patch) => patch,
+      schedulerRuntime: () => ({
+        syncConfigNow: async (reason) => {
+          syncReasons.push(reason)
+          return { ok: true, applied: true }
+        },
+      }),
+      routingConfig: {},
+      readBody: async (r) => r.body || {},
+      requireAuth: (req) => {
+        req.panelRole = 'admin'
+        req.panelUser = 'admin'
+        req.panelUserId = 'u-admin'
+        req.apiKeyKind = 'master'
+        return true
+      },
+      json: respondJsonWithRetryHeader,
+    })
+
+    const callPanel = async (method, urlPath, body = null) => {
+      const reqObj = Object.assign(new EventEmitter(), { method, url: urlPath, headers: {}, body })
+      const resObj = makeMockRes()
+      await panelHandler(reqObj, resObj, new URL(`http://localhost${urlPath}`))
+      return resObj
+    }
+
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const now = Date.now()
+    const policy = { enabled: true, device_block_enabled: true, session_block_enabled: true }
+    const inbound = req('turn after panel unban')
+    const headers = { 'x-claude-code-session-id': SESSION }
+    const identity = { principal: 'key:panel-1', sessionId: SESSION }
+
+    // 1. Dual-written session blocked in both tables; warm cache via evaluateProtocolIntercept.
+    sessions.block({ sessionId: SESSION, requestId: 'req-p-1', reason: 'upstream:usage_policy' })
+    devices.recordViolation(identity, {
+      requestId: 'req-p-1',
+      reason: 'upstream:usage_policy',
+      steps: [10, 60, 0],
+      now,
+    })
+    assert.equal(
+      (
+        await evaluateProtocolIntercept({
+          inbound,
+          body: inbound,
+          headers,
+          identity,
+          policy,
+          devices,
+          sessions,
+          requestId: 'req-p-2',
+          now,
+        })
+      ).action,
+      'block',
+    )
+
+    const delDual = await callPanel('DELETE', '/api/panel/refusal-session-blocks', { session_id: SESSION })
+    assert.equal(delDual.statusCode, 200)
+    assert.equal(sessions.get(SESSION), null)
+    assert.equal(devices.findBan(identity, now), null)
+    assert.equal(
+      (
+        await evaluateProtocolIntercept({
+          inbound,
+          body: inbound,
+          headers,
+          identity,
+          policy,
+          devices,
+          sessions,
+          requestId: 'req-p-3',
+          now,
+        })
+      ).action,
+      'pass',
+    )
+
+    // 2. Session present ONLY in refusal_device_blocks (e.g. upstream_400 10m cooldown) returns 200 and unblocks.
+    const sessOnlyInDevices = '11111111-2222-4333-8444-555555555555'
+    const devOnlyIdentity = { principal: 'key:panel-1', sessionId: sessOnlyInDevices }
+    devices.blockSession(devOnlyIdentity, { requestId: 'req-p-400', reason: 'upstream_400:unknown', now })
+    assert.equal(
+      (
+        await evaluateProtocolIntercept({
+          inbound,
+          body: inbound,
+          headers: { 'x-claude-code-session-id': sessOnlyInDevices },
+          identity: devOnlyIdentity,
+          policy,
+          devices,
+          sessions,
+          requestId: 'req-p-400-check',
+          now,
+        })
+      ).action,
+      'block',
+    )
+    const delDevOnly = await callPanel('DELETE', '/api/panel/refusal-session-blocks', {
+      session_id: sessOnlyInDevices,
+    })
+    assert.equal(delDevOnly.statusCode, 200)
+    assert.equal(
+      (
+        await evaluateProtocolIntercept({
+          inbound,
+          body: inbound,
+          headers: { 'x-claude-code-session-id': sessOnlyInDevices },
+          identity: devOnlyIdentity,
+          policy,
+          devices,
+          sessions,
+          requestId: 'req-p-400-after',
+          now,
+        })
+      ).action,
+      'pass',
+    )
+
+    // 3. Unknown session returns 404.
+    const delMissing = await callPanel('DELETE', '/api/panel/refusal-session-blocks', {
+      session_id: '99999999-9999-4999-8999-999999999999',
+    })
+    assert.equal(delMissing.statusCode, 404)
+
+    // 4. confirm: true clears both tables' session rows while keeping subject_kind='device' bans intact.
+    const sessConfirm = '22222222-3333-4444-8555-666666666666'
+    sessions.block({ sessionId: sessConfirm, requestId: 'req-p-c1' })
+    devices.recordViolation(
+      { principal: 'key:panel-1', deviceId: 'dev-survive-1', sessionId: sessConfirm },
+      { requestId: 'req-p-c1', reason: 'jev:usage_policy', steps: [10, 60, 0], now },
+    )
+    const delConfirm = await callPanel('DELETE', '/api/panel/refusal-session-blocks', { confirm: true })
+    assert.equal(delConfirm.statusCode, 200)
+    assert.equal(sessions.count(), 0)
+    assert.equal(devices.findBan({ principal: 'key:panel-1', sessionId: sessConfirm }, now), null)
+    const survivingDevice = devices.findBan({ principal: 'key:panel-1', deviceId: 'dev-survive-1' }, now)
+    assert.ok(survivingDevice)
+    assert.equal(survivingDevice.subject_kind, 'device')
+
+    // 5. PUT /api/panel/onboarding triggers scheduler config sync; GET does not.
+    const getOnboard = await callPanel('GET', '/api/panel/onboarding')
+    assert.equal(getOnboard.statusCode, 200)
+    assert.equal(syncReasons.length, 0)
+
+    const putOnboard = await callPanel('PUT', '/api/panel/onboarding', { action: 'profile', mode: 'personal' })
+    assert.equal(putOnboard.statusCode, 200)
+    assert.ok(
+      syncReasons.includes('PUT:/api/panel/onboarding'),
+      `expected PUT:/api/panel/onboarding sync, got ${JSON.stringify(syncReasons)}`,
+    )
+  } finally {
+    closeDatabase()
+    await closeCacheRuntime()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('blockSession SQL atomically protects permanent bans, recordViolation avoids 23503 alias FK crash, and recordHit uses lightweight/async path', async () => {
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const guards = new RefusalGuardsRepo(db)
+    const start = Date.parse('2026-12-01T10:00:00.000Z')
+    const permId = { principal: 'user:perm-sql', deviceId: 'dev-perm-sql', sessionId: 'sess-perm-sql' }
+
+    // 1. Permanent session ban created by recordViolation must never be downgraded by blockSession
+    devices.recordViolation(permId, {
+      requestId: 'req-perm-1',
+      reason: 'jev:usage_policy',
+      steps: [10, 60, 0],
+      now: start,
+    })
+    const permBefore = devices.findBan(permId, start)
+    assert.equal(permBefore.subject_kind, 'session')
+    assert.equal(permBefore.expires_at, null)
+
+    const afterTemp = devices.blockSession(permId, {
+      requestId: 'req-temp-400',
+      reason: 'upstream_400:unknown',
+      ttlMs: 10 * 60_000,
+      now: start + 5_000,
+    })
+    assert.equal(afterTemp.expires_at, null)
+    assert.equal(afterTemp.reason, 'jev:usage_policy')
+    assert.equal(afterTemp.source_request_id, 'req-perm-1')
+    assert.equal(afterTemp.last_seen_at, permBefore.last_seen_at)
+
+    // 2. Concurrent admin remove(deviceKey) before alias insert must NOT fail with FK error (23503)
+    const raceId = { principal: 'user:fk', deviceId: 'dev-fk-1', machineId: 'mach-fk-1', sessionId: 'sess-fk-1' }
+    const created = devices.recordViolation(
+      { principal: 'user:fk', deviceId: 'dev-fk-1' },
+      { steps: [10, 60, 0], now: start },
+    )
+    // Simulate concurrent admin remove right before _bindAlias runs inside recordViolation
+    const origBindRun = devices._bindAlias.run.bind(devices._bindAlias)
+    let bindCalls = 0
+    devices._bindAlias.run = (...args) => {
+      bindCalls += 1
+      db.prepare('DELETE FROM refusal_device_blocks WHERE device_id = ?').run(created.device_id)
+      return origBindRun(...args)
+    }
+    try {
+      const res = devices.recordViolation(raceId, { steps: [10, 60, 0], now: start + 1_000 })
+      assert.ok(res)
+      assert.equal(bindCalls, 1)
+      // Session ban still committed cleanly despite parent device row being concurrently removed
+      assert.ok(devices.findBan({ principal: 'user:fk', sessionId: 'sess-fk-1' }, start + 1_000))
+    } finally {
+      devices._bindAlias.run = origBindRun
+    }
+
+    // 3. Lightweight SQLite recordHit executes UPDATE without trailing get()
+    sessions.block({ sessionId: SESSION })
+    guards.remember({ fingerprint: 'fp-hit-test', model: 'claude-opus-5', preview: 'hit' })
+    let devGetCalls = 0
+    let sessGetCalls = 0
+    let guardGetCalls = 0
+    const origDevGet = devices.get.bind(devices)
+    const origSessGet = sessions.get.bind(sessions)
+    const origGuardGet = guards.get.bind(guards)
+    devices.get = (...a) => {
+      devGetCalls += 1
+      return origDevGet(...a)
+    }
+    sessions.get = (...a) => {
+      sessGetCalls += 1
+      return origSessGet(...a)
+    }
+    guards.get = (...a) => {
+      guardGetCalls += 1
+      return origGuardGet(...a)
+    }
+    commitProtocolBlock({ action: 'block', kind: 'device', deviceId: permBefore.device_id }, { devices })
+    commitProtocolBlock({ action: 'block', kind: 'session', sessionId: SESSION }, { sessions })
+    commitProtocolBlock({ action: 'block', kind: 'exact', fingerprint: 'fp-hit-test' }, { repo: guards })
+    assert.equal(devGetCalls, 0, 'commitProtocolBlock device recordHit must not run trailing get()')
+    assert.equal(sessGetCalls, 0, 'commitProtocolBlock session recordHit must not run trailing get()')
+    assert.equal(guardGetCalls, 0, 'commitProtocolBlock guard recordHit must not run trailing get()')
+    assert.equal(origDevGet(permBefore.device_id).hit_count, 1)
+    assert.equal(origSessGet(SESSION).hit_count, 1)
+    assert.equal(origGuardGet('fp-hit-test').hit_count, 1)
+
+    // 4. Async pgPool recordHit offloads hit_count updates off the sync path
+    const asyncHits = []
+    const pgDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'pgPool') {
+          return {
+            async query(sql, params) {
+              asyncHits.push({ sql, params })
+              return { rowCount: 1 }
+            },
+          }
+        }
+        const v = Reflect.get(target, prop)
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    })
+    new RefusalDeviceBlocksRepo(pgDb).recordHit('dev-async-1')
+    new RefusalSessionBlocksRepo(pgDb).recordHit('sess-async-1')
+    new RefusalGuardsRepo(pgDb).recordHit('fp-async-1')
+    assert.equal(asyncHits.length, 3)
+    assert.match(asyncHits[0].sql, /UPDATE refusal_device_blocks SET hit_count = hit_count \+ 1/)
+    assert.match(asyncHits[1].sql, /UPDATE refusal_session_blocks SET hit_count = hit_count \+ 1/)
+    assert.match(asyncHits[2].sql, /UPDATE refusal_guards SET hit_count = hit_count \+ 1/)
+  })
 })

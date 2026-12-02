@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
+import type { VmRoutingConfig } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
@@ -40,11 +41,13 @@ import {
   type CreateExit,
 } from '@/features/vm/create-exit-field'
 import {
+  CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
   VM_REGIONS,
+  isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
 import {
@@ -155,6 +158,8 @@ export interface CreateVmDraft {
   dataplane: CreateVmDataplane
   setDataplane: (next: CreateVmDataplane) => void
   cragDisabledReason: string | null
+  cragOsSelected?: boolean
+  cragOsDisabledReason?: string | null
   kernel: string
   setKernel: (next: string) => void
   name: string
@@ -192,6 +197,59 @@ export interface CreateVmDraft {
 }
 
 /**
+ * 按「规格默认值 + 用户本次手动覆盖 + 目标宿主能力」推导新建/导入槽位的有效字段。
+ * 纯函数便于单测覆盖，也避免首屏 create-options 尚未返回时误清规格默认值。
+ */
+export function resolveCreateVmDefaults(input: {
+  vmCfg: VmRoutingConfig
+  platformOverride: Platform | null
+  dataplaneOverride: CreateVmDataplane | null
+  kernelOverride: string | null
+  regionOverride: string | null
+  localeOverride: string | null
+  cragDisabledReason: string | null
+}): {
+  platform: Platform
+  kernel: string
+  dataplane: CreateVmDataplane
+  region: string
+  locale: string
+  cragOsSelected: boolean
+  cragOsDisabledReason: string | null
+} {
+  const platform = input.platformOverride ?? input.vmCfg.default_platform
+  const cragOsDisabledReason =
+    platform === 'openai'
+      ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+      : input.cragDisabledReason
+  const preferredKernel = input.kernelOverride ?? input.vmCfg.default_kernel
+  const kernel =
+    isCragDebian13Kernel(preferredKernel) && cragOsDisabledReason !== null
+      ? KERNELS[0].id
+      : preferredKernel
+  const cragOsSelected = isCragDebian13Kernel(kernel)
+  const preferredDataplane =
+    input.dataplaneOverride ?? input.vmCfg.default_dataplane
+  const dataplane: CreateVmDataplane =
+    platform === 'anthropic' && input.cragDisabledReason === null
+      ? cragOsSelected
+        ? 'crag'
+        : preferredDataplane
+      : 'wrap'
+  const region = input.regionOverride ?? input.vmCfg.default_region
+  const locale = input.localeOverride ?? input.vmCfg.default_locale
+  return {
+    platform,
+    kernel,
+    dataplane,
+    region,
+    locale,
+    cragOsSelected,
+    cragOsDisabledReason,
+  }
+}
+
+/**
  * 创建槽位的全部草稿状态 + 提交。表单与规格单是同一份草稿的两种呈现，
  * 所以状态放在外层，导入流程把规格单放右栏，弹窗把它省掉。
  *
@@ -208,13 +266,16 @@ export function useCreateVmDraft({
   nodeId?: string
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
-  const [platform, setPlatform] = useState<Platform>('anthropic')
-  const [preferredDataplane, setDataplane] = useState<CreateVmDataplane>('wrap')
-  const [kernel, setKernel] = useState<string>(KERNELS[0].id)
+  const [platformOverride, setPlatformOverride] = useState<Platform | null>(
+    null
+  )
+  const [dataplaneOverride, setDataplaneOverride] =
+    useState<CreateVmDataplane | null>(null)
+  const [kernelOverride, setKernelOverride] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
-  const [region, setRegion] = useState<string>(VM_REGION_AUTO)
-  const [locale, setLocale] = useState<string>(VM_LOCALES[0][0])
+  const [regionOverride, setRegionOverride] = useState<string | null>(null)
+  const [localeOverride, setLocaleOverride] = useState<string | null>(null)
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
@@ -225,24 +286,58 @@ export function useCreateVmDraft({
   const me = useQuery(meQueryOptions())
   const createOptions = useQuery(vmCreateOptionsQueryOptions())
   const vmCfg = normalizeVmConfig(createOptions.data?.vm)
+  const platform = platformOverride ?? vmCfg.default_platform
   const preferredRuntime = runtimeOverride ?? vmCfg.default_runtime
   const memory = memoryOverride ?? vmCfg.memory
   const vcpus = vcpusOverride ?? vmCfg.vcpus
   const diskGb = diskOverride ?? vmCfg.disk_gb
+  const rawPreferredKernel = kernelOverride ?? vmCfg.default_kernel
+  const placementKernel =
+    platform === 'openai' && isCragDebian13Kernel(rawPreferredKernel)
+      ? KERNELS[0].id
+      : rawPreferredKernel
 
   const typedName = name.trim()
-  const placement = usePlacement(kernel, preferredRuntime, nodeId)
+  const placement = usePlacement(placementKernel, preferredRuntime, nodeId)
   const disabledReason = cragDisabledReason(
     placement,
     createOptions.data?.crag_supported,
     createOptions.isPending
   )
-  const dataplane =
-    platform === 'anthropic' && disabledReason === null
-      ? preferredDataplane
-      : 'wrap'
-  // 清除失效的选择，切回受支持的目标也不会自动选中 CRAG。
-  if (preferredDataplane !== dataplane) setDataplane(dataplane)
+  const resolved = resolveCreateVmDefaults({
+    vmCfg,
+    platformOverride,
+    dataplaneOverride,
+    kernelOverride,
+    regionOverride,
+    localeOverride,
+    cragDisabledReason: disabledReason,
+  })
+  const {
+    kernel: effectiveKernel,
+    dataplane,
+    region,
+    locale,
+    cragOsSelected,
+    cragOsDisabledReason,
+  } = resolved
+  const optionsSettled =
+    !createOptions.isPending && !placement.preflight.isFetching
+  // 仅当用户手动覆盖后又切到明确不支持的目标时清除手动覆盖，不覆盖默认规格继承。
+  if (
+    optionsSettled &&
+    kernelOverride !== null &&
+    kernelOverride !== effectiveKernel
+  ) {
+    setKernelOverride(effectiveKernel)
+  }
+  if (
+    optionsSettled &&
+    dataplaneOverride !== null &&
+    dataplaneOverride !== dataplane
+  ) {
+    setDataplaneOverride(dataplane)
+  }
   const kvmAvail: KvmAvailability = placement.nodeId
     ? kvmAvailabilityFromPreflight({
         fetching: placement.preflight.isFetching,
@@ -281,7 +376,7 @@ export function useCreateVmDraft({
         body: JSON.stringify({
           id,
           ...(typedName ? { name: typedName } : {}),
-          kernel,
+          kernel: effectiveKernel,
           locale,
           // 「自动」是纯 UI 哨兵值，不发给后端。
           region: region === VM_REGION_AUTO ? undefined : region,
@@ -336,21 +431,23 @@ export function useCreateVmDraft({
     isAdmin: me.data?.role === 'admin',
     pinnedAfter,
     platform,
-    setPlatform,
+    setPlatform: (next: Platform) => setPlatformOverride(next),
     dataplane,
-    setDataplane,
+    setDataplane: (next: CreateVmDataplane) => setDataplaneOverride(next),
     cragDisabledReason: disabledReason,
-    kernel,
-    setKernel,
+    cragOsSelected,
+    cragOsDisabledReason,
+    kernel: effectiveKernel,
+    setKernel: (next: string) => setKernelOverride(next),
     name,
     setName,
     typedName,
     after,
     setAfter,
     region,
-    setRegion,
+    setRegion: (next: string) => setRegionOverride(next),
     locale,
-    setLocale,
+    setLocale: (next: string) => setLocaleOverride(next),
     runtimeType,
     setRuntime: (next: RuntimeType) => setRuntimeOverride(next),
     memory,
@@ -443,7 +540,12 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
             : '虚拟机 (KVM)'
           : '容器 (Docker)',
     },
-    { label: '系统', value: kernelProfile(d.kernel)?.name || d.kernel },
+    {
+      label: '系统',
+      value: isCragDebian13Kernel(d.kernel)
+        ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
+        : kernelProfile(d.kernel)?.name || d.kernel,
+    },
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -571,6 +673,12 @@ export function CreateVmForm({
 }) {
   const remote = !!d.placement.nodeId
   const kvm = d.runtimeType === 'kvm'
+  const cragOs = d.cragOsSelected ?? isCragDebian13Kernel(d.kernel)
+  const cragOsDisabled =
+    d.cragOsDisabledReason ??
+    (d.platform === 'openai'
+      ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
+      : (d.cragDisabledReason ?? null))
 
   return (
     <div className='space-y-5'>
@@ -598,17 +706,24 @@ export function CreateVmForm({
         <Section
           title='推理内核'
           hint={
-            d.cragDisabledReason === null
-              ? '两套内核均预装，此处只选择运行内核'
-              : undefined
+            cragOs
+              ? '已选 CRAG Debian 13：自动锁定 CRAG 推理内核，使用会占用 CRAG 槽位。'
+              : d.cragDisabledReason === null
+                ? '两套内核均预装，此处只选择运行内核'
+                : undefined
           }
         >
           <ChoiceTiles
             label='推理内核'
-            value={d.dataplane}
+            value={cragOs ? 'crag' : d.dataplane}
             onChange={d.setDataplane}
             choices={[
-              { value: 'wrap', title: DATAPLANE_LABEL.wrap },
+              {
+                value: 'wrap',
+                title: DATAPLANE_LABEL.wrap,
+                disabled: cragOs,
+                detail: cragOs ? 'CRAG Debian 13 仅支持 CRAG 推理内核' : null,
+              },
               {
                 value: 'crag',
                 title: DATAPLANE_LABEL.crag,
@@ -662,12 +777,23 @@ export function CreateVmForm({
           value={d.kernel}
           onChange={d.setKernel}
           className='grid-cols-2 lg:grid-cols-4'
-          choices={KERNELS.map((k) => ({
-            value: k.id,
-            title: k.name,
-            detail: k.feats.slice(0, 2).join(' · '),
-          }))}
+          choices={KERNELS.map((k) => {
+            const isCragOs = isCragDebian13Kernel(k.id)
+            return {
+              value: k.id,
+              title: k.name,
+              disabled: isCragOs && cragOsDisabled !== null,
+              detail: isCragOs
+                ? cragOsDisabled || k.feats.slice(0, 2).join(' · ')
+                : k.feats.slice(0, 2).join(' · '),
+            }
+          })}
         />
+        {cragOs ? (
+          <p role='note' className='text-xs text-[color:var(--status-caution)]'>
+            {CRAG_DEBIAN13_SLOT_NOTICE}
+          </p>
+        ) : null}
       </Section>
 
       <Section
@@ -676,7 +802,7 @@ export function CreateVmForm({
         summaryCaution={d.memory === '256m' || d.memory === '512m'}
         hint={
           kvm
-            ? '固化到槽位，开机后不变。'
+            ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
             : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
         }
         action={

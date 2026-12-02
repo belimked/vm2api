@@ -9,6 +9,7 @@ import {
   releaseKernelInstallSafetyHold,
   resumePendingKernelInstalls,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
 } from '../../src/lib/vm/kernel-install.mjs'
 import { kvmKernelSelector, selectChangedPayloadFiles } from '../../src/lib/cluster/remote-slot-files.mjs'
@@ -38,7 +39,6 @@ import {
   seedEncryptedPackage,
 } from '../fixtures/crag-license.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { unitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
 
 const savedEnv = Object.fromEntries(
   ['KIN_SLOT_RUN_ROOT', 'KIN_CRAG_V2_ROOT', 'KIN_WRAP_CLI_ROOT', 'KIN_KERNEL_BIN', 'KIN_NATIVE_CLI_ROOT'].map((key) => [
@@ -1578,28 +1578,37 @@ for (const recoveredOk of [true, false]) {
   })
 }
 
-test('kernel installation resets an open request circuit only after verified readiness', async (t) => {
+test('kernel installation resets scheduler node health only after verified readiness', async (t) => {
   const { root } = fixture(t)
-  const account = 'existing-account'
-  t.after(() => unitCircuit.reset(account))
-  for (let i = 0; i < 3; i++) unitCircuit.recordFailure(account)
+  const unrested = []
+  const poolScheduler = {
+    healthCache: new Map([['vm-13', { ok: false }]]),
+    unrestVmNode(id) {
+      unrested.push(id)
+      return true
+    },
+  }
   const failed = await installKernelTargets({
     projectRoot: root,
     targets: target('cli-node'),
+    poolScheduler,
     ops: lifecycle(root, { startSlotReady: () => ({ ok: true, rust_ok: false }) }).ops,
   })
   assert.equal(failed.ok, false)
-  assert.equal(unitCircuit.view(account).state, 'open')
+  assert.equal(poolScheduler.healthCache.has('vm-13'), true)
+  assert.deepEqual(unrested, [])
   const repaired = await installKernelTargets({
     projectRoot: root,
     targets: target('cli-node'),
+    poolScheduler,
     ops: {
       ...lifecycle(root).ops,
       stopSlot: () => ({ ok: true }),
     },
   })
   assert.equal(repaired.ok, true, JSON.stringify(repaired))
-  assert.equal(unitCircuit.view(account).state, 'closed')
+  assert.equal(poolScheduler.healthCache.has('vm-13'), false)
+  assert.deepEqual(unrested, ['vm-13'])
 })
 
 test('a forced cancel stops the installer at its next checkpoint without starting the slot', async (t) => {
@@ -1709,4 +1718,93 @@ test('CRAG install preflight rejects a non-amd64 slot with crag_v2_arch_mismatch
   assert.equal(result.items[0].code, 'crag_v2_arch_mismatch')
   assert.equal(result.items[0].stopped, false)
   assert.deepEqual(fs.readFileSync(armVmFile), before)
+})
+
+test('reinstalling CRAG preserves native telemetry settings when telemetry_disabled is false or true', async (t) => {
+  const { root, vm, home } = fixture(t, {
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    seed_policy: { telemetry_disabled: false, claude_setting: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1' },
+  })
+  activateFixture(root, vm)
+  const settingsFile = path.join(home, '.claude', 'settings.json')
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      env: {
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_TELEMETRY: '1',
+        CLAUDE_CODE_DISABLE_TELEMETRY: '1',
+        CUSTOM: 'keep-across-reinstall',
+      },
+    }),
+  )
+  const seenOpts = []
+  const life = lifecycle(root, {
+    initializeSlotSeedFiles(project, candidate, _host, opts) {
+      seenOpts.push(opts)
+      return initializeSlotSeedFiles(project, candidate, slotHost({ ...candidate, node_id: null }), opts)
+    },
+  })
+  const onResult = await installKernelTargets({ projectRoot: root, targets: target('crag'), ops: life.ops })
+  assert.equal(onResult.ok, true, JSON.stringify(onResult))
+  assert.equal(seenOpts[0]?.cragNativeTelemetry, true)
+  const onSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(onSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+  assert.equal(onSettings.env.DISABLE_TELEMETRY, undefined)
+  assert.equal(onSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, undefined)
+  assert.equal(onSettings.env.DO_NOT_TRACK, undefined)
+  assert.equal(onSettings.env.CUSTOM, 'keep-across-reinstall')
+
+  // When telemetry_disabled is true, reinstalling CRAG must write CLAUDE_CODE_DISABLE_TELEMETRY='1'.
+  const updated = getVm(root, vm.id)
+  updated.seed_policy = { ...updated.seed_policy, telemetry_disabled: true }
+  fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(updated))
+  const offResult = await installKernelTargets({ projectRoot: root, targets: target('crag'), ops: life.ops })
+  assert.equal(offResult.ok, true, JSON.stringify(offResult))
+  const offSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(offSettings.env.DISABLE_TELEMETRY, '1')
+  assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_TELEMETRY, '1')
+  assert.equal(offSettings.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined)
+})
+
+test('batch cancel aborts remaining queued targets without touching subsequent VMs', async (t) => {
+  const { root, vm: vm1 } = fixture(t, { id: 'vm-batch-1' })
+  const vm2 = { ...vm1, id: 'vm-batch-2', name: 'batch-2' }
+  fs.writeFileSync(path.join(root, 'vms', `${vm2.id}.json`), JSON.stringify(vm2))
+  let releaseStop
+  const stopping = new Promise((resolve) => (releaseStop = resolve))
+  let stopEntered
+  const entered = new Promise((resolve) => (stopEntered = resolve))
+  const touched = []
+  const life = lifecycle(root, {
+    async stopSlot(current) {
+      touched.push(current.id)
+      if (current.id === vm1.id) {
+        stopEntered()
+        await stopping
+      }
+      return { ok: true, runtime: { ...current.runtime, stopped: true } }
+    },
+  })
+  const running = installKernelTargets({
+    projectRoot: root,
+    targets: [
+      { id: vm1.id, kernel: 'cli-node' },
+      { id: vm2.id, kernel: 'cli-node' },
+    ],
+    ops: life.ops,
+  })
+  await entered
+  const cancelled = cancelKernelInstall(vm1.id, { batch: true })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.batch, true)
+  releaseStop()
+  const result = await running
+  assert.equal(result.ok, false)
+  assert.equal(result.items.length, 2)
+  assert.equal(result.items[0].code, 'kernel_install_cancelled')
+  assert.equal(result.items[1].code, 'kernel_install_cancelled')
+  assert.deepEqual(touched, [vm1.id])
+  assert.deepEqual(cancelAllKernelInstalls(), [])
 })

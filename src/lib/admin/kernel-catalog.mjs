@@ -4,6 +4,7 @@ import path from 'node:path'
 import { Readable, Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
+import { CRAG_CLAUDE_DIR_RE, CRAG_CLAUDE_PATH_RE } from '../vm/slot-engine.mjs'
 import {
   cragTargetArch,
   cragV2Arch,
@@ -20,8 +21,11 @@ import { isReleaseTag } from './release.mjs'
 import {
   CRAG_V2_RELEASE_ASSET,
   fetchKernelReleaseMetadata,
+  geminiPayloadVersion,
   isCragPayloadTag,
+  isGeminiPayloadTag,
   openKernelReleaseAsset,
+  parseCragPayloadTag,
   selectCragV2Asset,
   selectKernelAsset,
   selectCliNodeAsset,
@@ -40,7 +44,163 @@ const baseFor = (root, kernel) =>
   kernel === 'crag' ? path.join(root, 'share/crag/kernels/v2') : path.join(root, 'share/wrap-cli-releases')
 const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
-const CRAG_PINNED_RELEASES = [
+export const CRAG_PINNED_RELEASES = [
+  {
+    tag: 'payload-2026.12.02-crag-5.0.2',
+    label:
+      '5.0.2（推荐）合入零注入动态计费头（5.0.1）、三平台槽位机器画像、3 类内核泄漏隔离与 /internal/v1/slot/reset，密钥零轮换',
+    size: 166854868,
+    manifestSha256: '94a551052b112567286fadb78213a4c9ad86dbb5a63669b2c63c138ca46d2a20',
+    sha256: '0fc6b7ab1dfef5094afb9341d96f50d0d799e9425270fac27c373ae37bc3dd0b',
+  },
+  {
+    tag: 'payload-2026.12.01-crag-5.0.1',
+    label: '5.0.1（历史）bug fix',
+    size: 166709243,
+    manifestSha256: '26a35d0619124281a1c852c9e09c4a0971da4bf178703da9ffdfa40491d03a5f',
+    sha256: 'd70d6965320d4d790061454f6af0cb99277f12ff608f4992f187146ab8cb759c',
+  },
+  {
+    tag: 'payload-2026.12.01-crag-5.0.0',
+    label:
+      '5.0.0（历史）授权字段 AAD 绑定与兼容桥（签发端默认 legacy，存量授权继续有效）、定向 VMP、fat LTO，密钥零轮换',
+    size: 166711241,
+    manifestSha256: 'fa4bb2be3991efb0f7d4a0bcc38aa63a6747d745832f4f73fcb21bd9e102f285',
+    sha256: '0834b9bad7abc991385ed268a600dacaabfbb5b66a0ee2da6f8d185d37316632',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.5',
+    label: '4.0.5（历史）修复 Mode B 零注入缺失 billing header prompt_version=、对齐 cli/human 入口与 PromptSpec SSOT',
+    size: 169916088,
+    manifestSha256: '48da0b148da0605d444b431fff97e1f1bfa9c39a545c5fe36eb5ba7aa1ce2667',
+    sha256: 'fed4fb5d741506eafff6e11ef2dac3fbaa03b1df2ced322ebf61ac251ee76763',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.4',
+    label: '4.0.4（历史）内嵌 2.1.321 协议规范 SSOT（Mode B 零注入缺失 billing header prompt_version=）',
+    size: 170015568,
+    manifestSha256: '322d7b63cf6be816784b5937a6c9d2730c7927d4d7be156c63d43ccba1918a67',
+    sha256: '8d8671687ac2ef442e13dc5a79a382e7a6acddef94472975ff6228b0ef802445',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.3',
+    label: '4.0.3（历史）修复 Mode B 缺失 safeguards 及 15+ 请求体 Beta 推导并保留调用方 anthropic-beta',
+    size: 169907349,
+    manifestSha256: 'aa3d9fcb1a852d6c0331ad3414101d4e9f2b835bc1674e494349b75f3faf8dde',
+    sha256: '8a882eebcf84ca0a1c1b0b8b8000acc4ee9aed54f16e83b08198ec854737d4dd',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.2',
+    label: '4.0.2（历史）默认 native_multisession 与 KVM 沙箱加固（Mode B 缺 safeguards 等请求体 Beta 推导）',
+    size: 169904599,
+    manifestSha256: '4c3c84480621f77b0592eab3511602c61a152eed27af39154c79c3fdc5c5c481',
+    sha256: '6b9527c48362e43bc84fb720ea3a8327d249dafa58111dcf9d54779b5bf29fa8',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.1',
+    label: '4.0.1（历史）修复 crag-debian13 KVM `/run` noexec 下原生资产回退至可执行 `work_dir`',
+    size: 169747934,
+    manifestSha256: '90f10cd63537fc33587de57d9c436496f50df8ab20b7427f9d439eab876300c7',
+    sha256: '3a194c5c9755b7a0c08ce3b2e7c67a505eba82038cbdaf784e4940cf4afa17fa',
+  },
+  {
+    tag: 'payload-2026.11.30-crag-4.0.0',
+    label: '4.0.0（历史）V5.1 native_shm 双平面接管（KVM 缺 noexec 资产目录回退）',
+    size: 169859835,
+    manifestSha256: '4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2',
+    sha256: '9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a',
+  },
+  {
+    tag: 'payload-2026.11.28-crag-3.1.31',
+    label: '3.1.31（历史·V4 Headless Bridge）收口 wire.rs Beta SSOT、门控 diagnostics 注入并移除重复 runtime beta 推导',
+    size: 168956657,
+    manifestSha256: '270fcd28e6e61e597d5425f861c4c7dcda532b7991c31fabcf35ffb552c81cd0',
+    sha256: '58ef8c34d2a8d13451ad221113b7eb17288dfa3600f6fd740e41601c843c51a9',
+  },
+  {
+    tag: 'payload-2026.11.28-crag-3.1.30',
+    label: '3.1.30（历史）缺 diagnostics 门控与模板 scope/extra_betas 防护',
+    size: 168939626,
+    manifestSha256: '129dde38496b20ea8d9d8582551a0138ffaa02bba3f751e9c4de360388bbd33c',
+    sha256: '46d3fced7991064275770f9143475e6d5c28d449e7579e5698c463b84a15c1bd',
+  },
+  {
+    tag: 'payload-2026.11.28-crag-3.1.29',
+    label: '3.1.29（历史）缺 3.1.30–3.1.31 顶层缓存/Haiku 5.5/count_tokens 与 beta SSOT 修复',
+    size: 168929186,
+    manifestSha256: 'b035d4e6824c3c15f53be8d58bed3b37192ef1fe44bcd2f5e6f9a9af72fc24a5',
+    sha256: '2c780520df6f3301e267cc1d521167964c0d96371847b738c37f18068e61371e',
+  },
+  {
+    tag: 'payload-2026.11.28-crag-3.1.27',
+    label: '3.1.27（历史·含 409/inline-tools 缺陷）统一 PromptSpec v1',
+    size: 168930962,
+    manifestSha256: '6b8ad1e85df367c37f22cfc7661a67e51d8ccba72a21408d64efef8e02162c2e',
+    sha256: '31d94d341061789bdda7f34f115cf35037b913c43b55c8df65ae1f7061388ecb',
+  },
+  {
+    tag: 'payload-2026.11.28-crag-3.1.26',
+    label: '3.1.26（历史·含 409/inline-tools 缺陷）原生 V4 Headless Bridge',
+    size: 168863735,
+    manifestSha256: 'e8a6cd7e0481622c48c03fb50ab039f9d3ccd87a5c5534770570a4f5181959b9',
+    sha256: 'cad5fe5ebb7c35d7c8eec54265d346c7faad7a09358c859cd3d4d8fe4bed14e5',
+  },
+  {
+    tag: 'payload-2026.11.27-crag-3.1.25',
+    label: '3.1.25 修复空串 crag_prompt replace 静默回退官方提示词',
+    size: 171332562,
+    manifestSha256: '7d95b8f9228ce3248536193c995cd8ca6f39ad3742fdcf08681fb9202e26b09f',
+    sha256: '005a664e9358a78d94b216d7648d099ddfa7ddebc14f725e41ce248edffd121f',
+  },
+  {
+    tag: 'payload-2026.11.27-crag-3.1.24',
+    label: '3.1.24 修复工具续接拒答后追问死锁 409',
+    size: 171335019,
+    manifestSha256: 'c6dc588ef37a575673258bafa1db7d2ef8901daccd991890fc58bb7bf8fb601a',
+    sha256: 'f6342c577784159a89352c0aab8fb4ea86f0cc55a024c59904c530dbdbcad934',
+  },
+  {
+    tag: 'payload-2026.11.26-crag-3.1.23',
+    label: '3.1.23 Advisor 用量 iterations 透传与输入归一化',
+    size: 171335938,
+    manifestSha256: '52ec5b674d8df1da42c81d823b75f37245ee43e327018e99d5a5f4b514737daf',
+    sha256: '701a1d9e3799fd34729941c6b942c47d365da629c2a465fe72045eeacc16da00',
+  },
+  {
+    tag: 'payload-2026.11.26-crag-3.1.22',
+    label: '3.1.22 Advisor 工具多余 input_schema 归一化透传',
+    size: 171330504,
+    manifestSha256: 'af6d6808a500f48d0138d71606e59fc38697c2762e708ba21b6306d669fc3c82',
+    sha256: '2f1bfef54f50902cce8ca62c6ae0a986017e2e28d8ca7cf430e9e006982237cc',
+  },
+  {
+    tag: 'payload-2026.11.26-crag-3.1.21',
+    label: '3.1.21 原生遥测真实上传观测与验证',
+    size: 171328602,
+    manifestSha256: '5fb232bcaeb15bb2025afd6efcd0cb0c8ae7b3cc5caac9e2b063e008f30816d3',
+    sha256: '288d4120768c984fc01df90303da27d8755898046db9954c4312e8fa0e6dc469',
+  },
+  {
+    tag: 'payload-2026.11.25-crag-3.1.20',
+    label: '3.1.20 转录文件回收、401续跑重试与 OAuth 用量转发',
+    size: 171286019,
+    manifestSha256: 'b34b3574bd4e2232c28706d56d5c1ff7524a65df630c10b3a4f16746ffd5e09b',
+    sha256: '8b0d2bd3d9a3944f9f4532f1f2b260003f2337380a6d35420a5e670be2fe8aa6',
+  },
+  {
+    tag: 'payload-2026.11.25-crag-3.1.18',
+    label: '3.1.18 中断工具续接冷却恢复与审查结果透传',
+    size: 171194028,
+    manifestSha256: 'b45291ebb3d336b1c66e2a1338a056f877dd6423bedcb02dc8b2717608fbb569',
+    sha256: '007837bfaf155c9e5897dfddc7d4e29d5a993689c3cfc7faec595f78edfd7c8b',
+  },
+  {
+    tag: 'payload-2026.11.24-crag-3.1.17',
+    label: '3.1.17 Auto Mode 审查结果透传修复',
+    size: 171083280,
+    manifestSha256: '1dfcbc08d475cbc6872e03b207389be01d6207366e3f27530cb97586f6a66ed8',
+    sha256: '207fb45bf6799a91b39957f2cb42e00b61e9457b7804d30d321cc9fece84b1ab',
+  },
   {
     tag: 'payload-2026.11.23-crag-3.1.14',
     label: '3.1.14 MCP 续接恢复修复',
@@ -264,14 +424,19 @@ function fingerprint(root) {
   visit(root)
   return JSON.stringify(rows)
 }
-function verifiedPackage(root, arch = cragV2Arch()) {
-  const key = `${root}\0${arch}`
+function verifiedPackage(root, arch = cragV2Arch(), extraVerifyOpts = null) {
+  const allowUnbundled = extraVerifyOpts?.allowUnbundledStore === true
+  const storeRoot = allowUnbundled ? String(extraVerifyOpts?.sharedClaudeStoreRoot || '') : ''
+  const key = `${root}\0${arch}\0${allowUnbundled ? '1' : '0'}\0${storeRoot}`
   try {
     const before = fingerprint(root)
     const cached = verificationCache.get(key)
     if (cached?.fingerprint === before) return cached.result
     verificationCache.delete(key)
-    const result = verifyCragV2Tree(root, { arch })
+    const result = verifyCragV2Tree(root, {
+      arch,
+      ...(allowUnbundled ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
+    })
     if (result.ok && fingerprint(root) === before) {
       verificationCache.set(key, { fingerprint: before, result })
       if (verificationCache.size > 8) verificationCache.delete(verificationCache.keys().next().value)
@@ -317,6 +482,8 @@ function publicProduct(id, ready, meta = {}, code) {
       ? { release_options: CRAG_PINNED_RELEASES.filter(({ label }) => label).map(({ tag, label }) => ({ tag, label })) }
       : {}),
     ...(isCragPayloadTag(meta.payload_tag) ? { payload_tag: meta.payload_tag } : {}),
+    ...(Array.isArray(meta.capabilities) && meta.capabilities.length ? { capabilities: [...meta.capabilities] } : {}),
+    ...(Number.isInteger(meta.kernel_generation) ? { kernel_generation: meta.kernel_generation } : {}),
     ...(!ready
       ? {
           code,
@@ -375,7 +542,9 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
   try {
     const cragArch = archFor(projectRoot, 'crag', runtimeOptions)
     const root = cragV2PackageRoot(projectRoot, cragArch)
-    const verified = root ? verifiedPackage(root, cragArch) : { ok: false, code: 'crag_v2_package_missing' }
+    const verified = root
+      ? verifiedPackage(root, cragArch, runtimeOptions)
+      : { ok: false, code: 'crag_v2_package_missing' }
     const release = root ? selectedReleaseInfo(projectRoot, 'crag', root, cragArch) : {}
     if (verified.ok && !release.payload_tag) {
       const manifestSha256 = crypto
@@ -389,7 +558,17 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
       'crag',
       verified.ok,
       {
-        ...(verified.ok ? { version: verified.manifest.version } : {}),
+        ...(verified.ok
+          ? {
+              version: verified.manifest.software_version || verified.manifest.version,
+              ...(Array.isArray(verified.manifest.capabilities) && verified.manifest.capabilities.length
+                ? { capabilities: verified.manifest.capabilities }
+                : {}),
+              ...(Number.isInteger(verified.manifest.kernel_generation)
+                ? { kernel_generation: verified.manifest.kernel_generation }
+                : {}),
+            }
+          : {}),
         ...release,
       },
       verified.code,
@@ -439,9 +618,22 @@ async function downloadFile(asset, dest, max, fetchImpl) {
   if (!elfFile(dest)) throw coded('kernel_not_elf', '内核不是 Linux amd64 ELF')
 }
 
+const CRAG_TAR_BASE_FILES = new Set([
+  'manifest.json',
+  'crag-v2',
+  'crag-v2.payload.enc',
+  'crag-license-public.pem',
+  'kernel.json.example',
+  'unpack-note.md',
+  'LICENSES.txt',
+  'LICENSE.txt',
+])
+
+const CRAG_TAR_CLAUDE_FILES = new Set(['claude', 'LICENSE.md', 'THIRD_PARTY_NOTICES.txt'])
+
 // Parse the bounded ustar stream ourselves. No external extractor ever sees an
 // unchecked name, link, extension record, device, duplicate, or numeric size.
-class PackageTar extends Writable {
+export class PackageTar extends Writable {
   constructor(root) {
     super()
     this.root = root
@@ -454,6 +646,7 @@ class PackageTar extends Writable {
     this.zeros = 0
     this.total = 0
     this.layout = null
+    this.claudeDir = null
   }
   number(header, start, length) {
     const value = header
@@ -513,34 +706,42 @@ class PackageTar extends Writable {
         name = '.'
       } else if (wrapped) name = name.slice(wrapper.length + 1)
     }
-    const allowedFiles = [
-      'manifest.json',
-      'crag-v2',
-      'crag-v2.payload.enc',
-      'crag-license-public.pem',
-      'kernel.json.example',
-      'unpack-note.md',
-      'LICENSES.txt',
-      'LICENSE.txt',
-      'claude-code-2.1.321/claude',
-      'claude-code-2.1.321/LICENSE.md',
-      'claude-code-2.1.321/THIRD_PARTY_NOTICES.txt',
-    ]
-    if (directory ? !['.', 'claude-code-2.1.321'].includes(name) : !allowedFiles.includes(name))
-      throw coded('crag_v2_archive_invalid', 'CRAG tar 包含非官方发行成员')
+    let allowed = false
+    if (directory) {
+      if (name === '.') {
+        allowed = true
+      } else if (CRAG_CLAUDE_DIR_RE.test(name)) {
+        if (this.claudeDir && this.claudeDir !== name) {
+          throw coded('crag_v2_archive_invalid', 'CRAG tar 不能包含多个官方 Claude 版本目录')
+        }
+        this.claudeDir = name
+        allowed = true
+      }
+    } else if (CRAG_TAR_BASE_FILES.has(name)) {
+      allowed = true
+    } else {
+      const parts = name.split('/')
+      if (parts.length === 2 && CRAG_CLAUDE_DIR_RE.test(parts[0]) && CRAG_TAR_CLAUDE_FILES.has(parts[1])) {
+        if (this.claudeDir && this.claudeDir !== parts[0]) {
+          throw coded('crag_v2_archive_invalid', 'CRAG tar 不能包含多个官方 Claude 版本目录')
+        }
+        this.claudeDir = parts[0]
+        allowed = true
+      }
+    }
+    if (!allowed) throw coded('crag_v2_archive_invalid', 'CRAG tar 包含非官方发行成员')
     if (this.names.has(name) || this.names.size >= MAX_MEMBERS)
       throw coded('crag_v2_archive_invalid', 'CRAG tar 成员重复或过多')
     this.names.add(name)
     const size = this.number(h, 124, 12)
     const mode = this.number(h, 100, 8)
-    const memberLimit =
-      name === 'claude-code-2.1.321/claude'
-        ? MAX_ARCHIVE
-        : name === 'crag-v2.payload.enc'
-          ? 128 * 1024 * 1024
-          : name === 'crag-v2'
-            ? 32 * 1024 * 1024
-            : 1024 * 1024
+    const memberLimit = CRAG_CLAUDE_PATH_RE.test(name)
+      ? MAX_ARCHIVE
+      : name === 'crag-v2.payload.enc'
+        ? 128 * 1024 * 1024
+        : name === 'crag-v2'
+          ? 32 * 1024 * 1024
+          : 1024 * 1024
     if ((directory && size) || size > memberLimit || mode & 0o7000)
       throw coded('crag_v2_archive_invalid', 'CRAG tar 成员大小或权限无效')
     this.total += size
@@ -649,9 +850,9 @@ function inferRelease(base, kernel, relative) {
         .digest('hex')
       const known = CRAG_PINNED_RELEASES.find((entry) => entry.manifestSha256 === sha)
       if (!known) return null
-      const version = /-crag-(\d+\.\d+\.\d+)$/.exec(known.tag)?.[1]
+      const parsed = parseCragPayloadTag(known.tag)
       return {
-        ...(version ? { tag: `v${version}`, version } : {}),
+        ...(parsed ? { tag: `v${parsed.baseVersion}`, version: parsed.baseVersion } : {}),
         asset: CRAG_V2_RELEASE_ASSET,
         payload_tag: known.tag,
       }
@@ -872,6 +1073,20 @@ export function cragReleasePin(projectRoot) {
   if (!isCragPayloadTag(tag)) return null
   const pinned = CRAG_PINNED_RELEASES.find((entry) => entry.tag === tag)
   return { tag, ...(pinned?.label ? { label: pinned.label } : {}) }
+}
+
+// The deployed release pins one CRAGGemini payload under geminiDefaultLinuxAmd64.
+// Expose its tag and version so the kernel page can display and target that pin.
+export function geminiReleasePin(projectRoot) {
+  let tag
+  try {
+    tag = releasePayload(projectRoot)?.geminiDefaultLinuxAmd64?.tag
+  } catch {
+    return null
+  }
+  if (!isGeminiPayloadTag(tag)) return null
+  const version = geminiPayloadVersion(tag)
+  return version ? { tag, version } : { tag }
 }
 
 export async function pullKernelRelease(

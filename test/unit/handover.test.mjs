@@ -79,7 +79,6 @@ test('a handed-over relay leaves the socket path to the new leader', async () =>
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-import { SeatPlanner } from '../../src/lib/pool/seat-planner.mjs'
 import {
   createForeignLoad,
   exportLiveLoad,
@@ -93,7 +92,6 @@ function fakeScheduler() {
     inflight: new Map(),
     inflightFamily: new Map(),
     vmInflight: new Map(),
-    planner: new SeatPlanner(),
     notified,
     notifyCapacity: (id) => notified.push(id),
     signalChange() {},
@@ -105,10 +103,9 @@ test('the new leader counts the draining peer load and takes it out again', () =
   peer.inflight.set('acct-1', 2)
   peer.inflightFamily.set('acct-1', new Map([['opus', 2]]))
   peer.vmInflight.set('vm-1', 2)
-  const peerSeat = peer.planner.open('sess:a', { vmId: 'vm-1', accountId: 'acct-1', cap: 4 })
-  peer.planner.hold(peerSeat)
   const quota = { inflight: new Map([['acct-1', 2]]) }
   const snap = exportLiveLoad({ scheduler: peer, accountQuota: quota })
+  assert.deepEqual(snap.seats, [])
 
   const me = fakeScheduler()
   me.inflight.set('acct-1', 1)
@@ -119,7 +116,7 @@ test('the new leader counts the draining peer load and takes it out again', () =
   assert.equal(me.inflightFamily.get('acct-1').get('opus'), 2)
   assert.equal(me.vmInflight.get('vm-1'), 2)
   assert.equal(myQuota.inflight.get('acct-1'), 3)
-  assert.equal(me.planner.openCount('vm-1'), 1, 'peer seat occupies a slot here')
+  assert.equal(foreign.ghostSeatCount(), 0)
 
   // One peer request finished.
   foreign.apply({
@@ -130,26 +127,13 @@ test('the new leader counts the draining peer load and takes it out again', () =
     families: { 'acct-1': { opus: 1 } },
   })
   assert.equal(me.inflight.get('acct-1'), 2)
-  assert.equal(me.planner.openCount('vm-1'), 1)
 
   foreign.clear()
   assert.equal(me.inflight.get('acct-1'), 1, 'own load is untouched')
   assert.equal(me.vmInflight.has('vm-1'), false)
   assert.equal(myQuota.inflight.get('acct-1'), 1)
   assert.equal(me.inflightFamily.has('acct-1'), false)
-  assert.equal(me.planner.openCount('vm-1'), 0, 'idle ghost seat is freed')
   assert.ok(me.notified.includes('acct-1'))
-})
-
-test('a ghost seat the session continued on here is kept when the peer lets go', () => {
-  const me = fakeScheduler()
-  const foreign = createForeignLoad({ scheduler: me })
-  foreign.apply({ seats: [{ seatKey: 'sess:b', vmId: 'vm-2', accountId: 'acct-2', index: 0 }] })
-  const seat = me.planner.seatOf('sess:b')
-  me.planner.hold(seat)
-  foreign.clear()
-  assert.equal(me.planner.seatOf('sess:b'), seat)
-  assert.equal(me.planner.openCount('vm-2'), 1)
 })
 
 test('load file round trip; a removed file counts as no load, a stale one keeps its snapshot and is logged', async () => {
@@ -186,54 +170,6 @@ test('load file round trip; a removed file counts as no load, a stale one keeps 
   assert.equal(me.inflight.has('a'), false)
   reader.stop()
   fs.rmSync(dir, { recursive: true, force: true })
-})
-
-test('a family seat that left home while still streaming is exported and restored off-home', () => {
-  const peer = fakeScheduler()
-  const away = peer.planner.open('sess:f', { vmId: 'vm-1', accountId: 'acct-1', cap: 4 })
-  away.family = true
-  peer.planner.hold(away)
-  // The session moved to vm-2 while its subagent on vm-1 is still running (#1627).
-  peer.planner.leaveHome(away)
-  const home = peer.planner.open('sess:f', { vmId: 'vm-2', accountId: 'acct-2', cap: 4 })
-  home.family = true
-  peer.planner.hold(home)
-  assert.equal(peer.planner.seats.get('sess:f'), home)
-  const snap = exportLiveLoad({ scheduler: peer })
-  assert.deepEqual(snap.seats.map((s) => [s.vmId, s.home, s.family]).sort(), [
-    ['vm-1', false, true],
-    ['vm-2', true, true],
-  ])
-
-  const me = fakeScheduler()
-  const foreign = createForeignLoad({ scheduler: me })
-  foreign.apply(snap)
-  assert.equal(me.planner.openCount('vm-1'), 1, 'off-home seat occupies its cell')
-  assert.equal(me.planner.openCount('vm-2'), 1)
-  assert.equal(me.planner.seatOf('sess:f').vmId, 'vm-2', 'home stays the peer home')
-  // The subagent on vm-1 finishes on the peer: that cell frees, the home stays.
-  foreign.apply({ ...snap, seats: snap.seats.filter((s) => s.home) })
-  assert.equal(me.planner.openCount('vm-1'), 0)
-  assert.equal(me.planner.openCount('vm-2'), 1)
-  foreign.clear()
-  assert.equal(me.planner.openCount('vm-2'), 0)
-})
-
-test('a request the new leader finishes first does not free a seat the peer still streams on', () => {
-  const me = fakeScheduler()
-  const foreign = createForeignLoad({ scheduler: me })
-  const snap = { seats: [{ seatKey: 'sess:c', vmId: 'vm-3', accountId: 'acct-3', index: 0 }] }
-  foreign.apply(snap)
-  const seat = me.planner.seatOf('sess:c')
-  // The same session sends a request to the new leader, which finishes before the peer's.
-  me.planner.hold(seat)
-  me.planner.release(seat)
-  assert.equal(me.planner.seatOf('sess:c'), seat, 'peer hold keeps the seat')
-  assert.equal(me.planner.openCount('vm-3'), 1)
-  foreign.apply(snap)
-  assert.equal(me.planner.openCount('vm-3'), 1)
-  foreign.clear()
-  assert.equal(me.planner.openCount('vm-3'), 0, 'freed once the peer lets go')
 })
 
 test('managed-key concurrency of the draining peer counts here', () => {
@@ -289,6 +225,7 @@ test('reader reports the peer gone once: file removed, heartbeat lost, or never 
 })
 
 import { ClusterManager } from '../../src/lib/cluster/cluster-manager.mjs'
+import { startDashboardAggregator, stopDashboardAggregator } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 
 test('standby pre-dials node links and activation adopts them instead of dialling again', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-prewarm-'))
@@ -338,4 +275,23 @@ test('every leader background setInterval in server.mjs stops on handover instea
     'background intervals must register with onLeaderStop so SIGUSR1 handover stops them while draining',
   )
   assert.ok(block.includes('const timer = setInterval(warmGemini, 30_000)'))
+  assert.ok(
+    src.includes('openDatabaseAsync({ dataDir, pooled: true, enableAggregator: false })'),
+    'standby must not start the PostgreSQL dashboard aggregator before activation',
+  )
+  assert.ok(block.includes('startDashboardAggregator(getPgPool())'))
+  assert.ok(block.includes('onLeaderStop(() => stopDashboardAggregator())'))
+})
+
+test('stopDashboardAggregator cancels the initial kickoff timer before it touches the pool', async () => {
+  let connects = 0
+  const fakePool = {
+    async connect() {
+      connects += 1
+      throw new Error('should not connect after stopDashboardAggregator')
+    },
+  }
+  startDashboardAggregator(fakePool, { intervalMs: 10_000 })
+  stopDashboardAggregator()
+  assert.equal(connects, 0)
 })

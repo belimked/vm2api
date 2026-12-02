@@ -1,5 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import {
   DEFAULT_GEMINI_TEST_PROMPT,
   defaultGeminiTestModel,
@@ -10,6 +11,7 @@ import {
   geminiInferenceErrorAction,
   geminiInferenceErrorLabel,
   geminiInferenceLabel,
+  geminiUnschedulableLabel,
   groupGeminiModels,
 } from './gemini-account-status'
 import {
@@ -168,6 +170,32 @@ describe('Gemini account presentation', () => {
     const blocked = { ...slot(candidate), unschedulable_text: hostBlocker }
     expect(vmCredDead(blocked)).toBe(false)
     expect(credentialStatus(blocked).text).toBe('已完成官方 Google 授权')
+    expect(
+      geminiHostBlocker(candidate, {
+        available: true,
+        payload_state: 'installed',
+        oauth_runtime_issue: 'gemini_sandbox_apparmor_restricted',
+      })
+    ).toBe('宿主 AppArmor 限制了 Gemini 沙箱')
+    expect(
+      geminiHostBlocker(candidate, {
+        available: true,
+        payload_state: 'installed',
+        oauth_runtime_issue: 'gemini_sandbox_unavailable',
+      })
+    ).toBe('宿主非特权沙箱（bwrap）不可用')
+    expect(
+      geminiInferenceErrorLabel('gemini_sandbox_apparmor_restricted')
+    ).toBe('宿主 AppArmor 限制了 Gemini 沙箱')
+    expect(
+      geminiInferenceErrorAction('gemini_sandbox_apparmor_restricted')
+    ).toContain('prepare-gemini')
+    expect(geminiInferenceErrorLabel('gemini_sandbox_unavailable')).toBe(
+      '宿主非特权沙箱不可用'
+    )
+    expect(geminiInferenceErrorAction('gemini_sandbox_unavailable')).toContain(
+      'bubblewrap'
+    )
   })
 
   it.each([
@@ -208,30 +236,88 @@ describe('Gemini account presentation', () => {
       vmCredDead(slot({ ...candidate, auth_state: 'reauth_required' }))
     ).toBe(true)
     expect(geminiInferenceErrorLabel('gemini_location_unsupported')).toBe(
-      'Google 地区资格受限'
+      'Google 403：地区或账号受限'
     )
     expect(
       geminiInferenceErrorLabel('gemini_account_verification_required')
     ).toBe('Google 账号需先完成浏览器验证')
     expect(geminiInferenceErrorLabel('gemini_account_ineligible')).toBe(
-      'Google 账号不符合 Antigravity 资格'
+      'Google 账号不符合资格或可能已停用'
     )
     expect(geminiInferenceErrorLabel('license_required')).toBe(
       '未绑定 CRAGGemini 订阅席位'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
-      '宿主运行环境故障'
+      'CRAGGemini 常驻内核不可用'
     )
     expect(geminiInferenceErrorLabel('gemini_authorization_unavailable')).toBe(
-      '宿主运行环境故障'
+      'Google 授权服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_tty_unavailable')).toBe(
+      '宿主机虚拟终端资源耗尽'
+    )
+    expect(geminiInferenceErrorLabel('gemini_native_bridge_timeout')).toBe(
+      'CRAGGemini 桥接握手超时'
+    )
+    expect(geminiInferenceErrorLabel('gemini_inference_start_failed')).toBe(
+      '本地推理进程启动失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_unavailable')).toBe(
+      'Gemini 宿主服务暂不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_protocol_error')).toBe(
+      'Gemini 宿主服务协议不兼容'
+    )
+    expect(geminiInferenceErrorLabel('gemini_terminal_unavailable')).toBe(
+      '宿主机终端服务不可用'
+    )
+    expect(geminiInferenceErrorLabel('gemini_host_socket_missing')).toBe(
+      '找不到 Gemini 控制 socket'
+    )
+    expect(geminiUnschedulableLabel('env_not_ready')).toBe(
+      '宿主环境未就绪 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('quota_restricted')).toBe(
+      '配额受限 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('client_unsupported')).toBe(
+      '客户端版本不受支持 · 已暂停调度'
+    )
+    expect(geminiUnschedulableLabel('error')).toBe('账号检查失败 · 已暂停调度')
+    expect(geminiUnschedulableLabel('partial')).toBe(
+      '账号信息不完整 · 已暂停调度'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
-      '未知原因'
+      '上游请求失败'
+    )
+    expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
+      '上游服务暂时不可用（503）'
+    )
+    expect(geminiInferenceErrorLabel('gemini_pool_overloaded')).toBe(
+      '号池高负载（全部账号不可调度）'
     )
     expect(geminiInferenceErrorLabel('raw upstream failure or secret')).toBe(
       '未知原因'
     )
     expect(geminiInferenceErrorLabel(null)).toBe('未知原因')
+
+    // 502 persisted unschedulable state projects to unschedulable schedule_state and accurate error text.
+    const parked502 = geminiSlot({
+      ...candidate,
+      unschedulable: {
+        reason: 'upstream_502',
+        detail: '502 bad gateway',
+        at: '2026-11-26T12:00:00Z',
+        upstream_status: 502,
+      },
+    })
+    expect(parked502.schedule_state).toBe('unschedulable')
+    expect(parked502.unschedulable_reason).toBe('upstream_502')
+    expect(parked502.unschedulable_text).toBe('上游 502 异常 · 已暂停调度')
+    expect(parked502.unschedulable_detail).toMatchObject({
+      message: '502 bad gateway',
+      upstream_status: 502,
+    })
   })
 
   it('uses only current inventory evidence after a rebind or restart', () => {
@@ -273,7 +359,7 @@ describe('Gemini account presentation', () => {
         'gemini-4-neon-high',
         'gemini-3.8-flash-high',
       ])
-    ).toBe('gemini-4-neon-high')
+    ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel([
         'gemini-4-neon-high',
@@ -283,7 +369,21 @@ describe('Gemini account presentation', () => {
     ).toBe('gemini-4-neon')
     expect(
       defaultGeminiTestModel(['gemini-3-flash', 'gemini-4-neon-medium'])
-    ).toBe('gemini-4-neon-medium')
+    ).toBe('gemini-4-neon')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'tab_flash_lite_preview',
+        'gemini-3.8-flash-medium',
+      ])
+    ).toBe('gemini-3.8-flash')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'gemini-4-hydrogen-tiered-high',
+        'gemini-4-hydrogen-high',
+      ])
+    ).toBe('gemini-4-hydrogen')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )
@@ -295,7 +395,16 @@ describe('Gemini account presentation', () => {
       geminiInferenceErrorAction('gemini_account_verification_required')
     ).toContain('验证链接')
     expect(geminiInferenceErrorAction('gemini_location_unsupported')).toContain(
+      '实际对话'
+    )
+    expect(geminiInferenceErrorAction('gemini_location_unsupported')).toContain(
       '代理'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_ineligible')).toContain(
+      'TOS_VIOLATION'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_ineligible')).toContain(
+      '申诉'
     )
     expect(geminiInferenceErrorAction('gemini_quota_exhausted')).toContain(
       '配额'
@@ -305,7 +414,13 @@ describe('Gemini account presentation', () => {
     )
     expect(geminiInferenceErrorAction('gemini_proxy_error')).toContain('SOCKS5')
     expect(geminiInferenceErrorAction('gemini_inference_failed')).toContain(
-      '刷新'
+      '切号重试'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '身份验证'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '风控'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')
@@ -338,6 +453,22 @@ describe('Gemini account presentation', () => {
         validation_url: 'https://evil.example/phish',
       })?.validationUrl
     ).toBeNull()
+    expect(
+      geminiEligibilityNotice({
+        eligibility: 'client_unsupported',
+      })
+    ).toMatchObject({
+      label: expect.stringContaining('UNSUPPORTED_CLIENT'),
+      action: expect.stringContaining('设置 → Gemini 维护'),
+      validationUrl: null,
+      advisory: false,
+    })
+    expect(geminiInferenceErrorLabel('gemini_client_unsupported')).toContain(
+      'UNSUPPORTED_CLIENT'
+    )
+    expect(geminiInferenceErrorAction('gemini_client_unsupported')).toContain(
+      'UNSUPPORTED_CLIENT'
+    )
     expect(geminiEligibilityNotice({ eligibility: null })).toBeNull()
 
     const stale = {
@@ -391,9 +522,17 @@ describe('Gemini account presentation', () => {
         'gpt-oss-120b-medium',
       ],
       [
-        { id: 'claude-sonnet-4-6-high', provider: 'anthropic', quota_group: '3p' },
+        {
+          id: 'claude-sonnet-4-6-high',
+          provider: 'anthropic',
+          quota_group: '3p',
+        },
         { id: 'gemini-4-neon', provider: 'google', quota_group: 'gemini' },
-        { id: 'gemini-4-argon', provider: 'google', quota_group: 'gemini-argon-wtu' },
+        {
+          id: 'gemini-4-argon',
+          provider: 'google',
+          quota_group: 'gemini-argon-wtu',
+        },
         { id: 'gpt-oss-120b-medium', provider: 'openai', quota_group: '3p' },
       ]
     )
@@ -417,4 +556,212 @@ describe('Gemini account presentation', () => {
       quotaGroup: '3p',
     })
   })
+})
+
+describe('gemini_native_config_invalid status copy', () => {
+  it('renders dedicated label and alignment action', () => {
+    expect(geminiInferenceErrorLabel('gemini_native_config_invalid')).toBe(
+      'CRAGGemini 配置被载荷拒绝'
+    )
+    expect(
+      geminiInferenceErrorAction('gemini_native_config_invalid')
+    ).toContain('对齐宿主脚本与签名载荷版本')
+  })
+
+  it('aligns CRAGGemini license mismatch, sync pending, and invalid guidance with real UI actions', () => {
+    expect(geminiInferenceErrorLabel('license_payload_key_mismatch')).toBe(
+      'CRAGGemini 许可与当前载荷版本不匹配'
+    )
+    expect(
+      geminiInferenceErrorAction('license_payload_key_mismatch')
+    ).toContain('重新绑定 CRAG 席位')
+    expect(geminiInferenceErrorLabel('gemini_subscription_sync_pending')).toBe(
+      'CRAGGemini 宿主订阅同步中'
+    )
+    expect(
+      geminiInferenceErrorAction('gemini_subscription_sync_pending')
+    ).toContain('继续同步订阅')
+    expect(geminiInferenceErrorAction('license_invalid')).toContain(
+      '重新绑定 CRAG 席位'
+    )
+    expect(geminiInferenceErrorAction('license_invalid')).not.toContain(
+      '释放后重新绑定'
+    )
+    expect(
+      geminiAccountStatus({
+        ...candidate,
+        crag_license: {
+          product: 'craggemini',
+          status: 'invalid',
+          valid: false,
+          code: 'license_payload_key_mismatch',
+        },
+      })
+    ).toMatchObject({
+      group: 'unschedulable',
+      blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
+    })
+  })
+
+  it('distinguishes TOS_VIOLATION and suspended accounts with safe Google appeal links', () => {
+    expect(
+      geminiInferenceErrorLabel('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('违反服务条款')
+    expect(
+      geminiInferenceErrorAction('gemini_account_ineligible', 'TOS_VIOLATION')
+    ).toContain('TOS_VIOLATION')
+    expect(geminiInferenceErrorLabel('gemini_account_suspended')).toContain(
+      '已停用'
+    )
+    expect(geminiInferenceErrorAction('gemini_account_suspended')).toContain(
+      '申诉'
+    )
+    expect(geminiInferenceErrorLabel('gemini_auth_failed')).toContain('403')
+
+    const tosNotice = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      error_message:
+        'This service has been disabled in this account for violation of Terms of Service.',
+      appeal_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+    })
+    expect(tosNotice).toMatchObject({
+      label: expect.stringContaining('TOS_VIOLATION'),
+      validationUrl: null,
+      appealUrl: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+      detail: expect.stringContaining('Terms of Service'),
+      advisory: false,
+    })
+
+    const unsafeAppeal = geminiEligibilityNotice({
+      eligibility: 'ineligible',
+      upstream_reason: 'TOS_VIOLATION',
+      appeal_url: 'https://evil.example/forms',
+    })
+    expect(unsafeAppeal?.appealUrl).toBeNull()
+  })
+})
+
+describe('Gemini quota and business completion evidence', () => {
+  const success = () => ({
+    model: 'gemini-4-neon-high',
+    source: 'business' as const,
+    finished_at: new Date(Date.now() - 1000).toISOString(),
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    valid: true,
+  })
+  const quota = (state: 'available' | 'partial' | 'exhausted' | 'unknown') => ({
+    state,
+    model_count: 2,
+    exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+    unknown_count: 0,
+    reset_at: null,
+    checked_at: null,
+  })
+  it('uses business completion without host tests and retains it during temporary blockers', () => {
+    const environment = {
+      ...candidate,
+      last_business_success: success(),
+      last_inference: evidence('failed'),
+    }
+    expect(geminiAccountStatus(environment).group).toBe('host_verified')
+    expect(
+      geminiAccountStatus({ ...environment, quota_status: quota('partial') })
+        .group
+    ).toBe('host_verified')
+    expect(
+      geminiAccountStatus({ ...environment, quota_status: quota('exhausted') })
+        .group
+    ).toBe('quota_exhausted')
+    expect(
+      geminiAccountStatus({ ...environment, auth_state: 'reauth_required' })
+        .group
+    ).toBe('bad')
+    expect(
+      geminiAccountStatus({ ...environment, proxy_ready: false }).group
+    ).toBe('unschedulable')
+    expect(
+      geminiAccountStatus({
+        ...environment,
+        schedulable: false,
+        auth_state: 'reauth_required',
+      }).group
+    ).toBe('off')
+    expect(
+      geminiAccountStatus({
+        ...environment,
+        restriction: {
+          reason: 'rate_limit',
+          text: '冷却',
+          until: Date.now() + 60000,
+        },
+      }).group
+    ).toBe('restricted')
+  })
+  it('does not promote expired or changed-identity evidence, or unknown quota, to a success', () => {
+    for (const proof of [
+      { ...success(), valid: false },
+      { ...success(), expires_at: new Date(0).toISOString() },
+    ]) {
+      expect(
+        geminiAccountStatus({ ...candidate, last_business_success: proof })
+          .group
+      ).toBe('pending')
+    }
+    expect(
+      geminiAccountStatus({ ...candidate, quota_status: quota('unknown') })
+        .group
+    ).toBe('pending')
+    expect(
+      geminiAccountStatus({
+        ...candidate,
+        account: { ...candidate.account!, state: 'ok' },
+      }).group
+    ).toBe('pending')
+  })
+  it('preserves missing request count as unknown and honors authoritative zero', () => {
+    expect(
+      geminiSlot({ ...candidate, max_concurrency: 10 }).seats_used
+    ).toBeNull()
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 0,
+        active_slots: 7,
+      }).seats_used
+    ).toBe(0)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 4,
+        active_slots: 0,
+      }).seats_used
+    ).toBe(4)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: -1,
+        active_slots: -2,
+      }).seats_used
+    ).toBeNull()
+    const vm = geminiSlot({ ...candidate, quota_status: quota('exhausted') })
+    expect(vm.schedule_state).toBe('restricted')
+    expect(fleetCounts([vm]).quota_exhausted).toBe(1)
+  })
+})
+
+it('labels account checks separately without inventing inference success', () => {
+  const status = geminiAccountStatus({
+    ...candidate,
+    account: {
+      ...candidate.account!,
+      state: 'ok',
+      checked_at: '2026-11-29T12:00:00Z',
+    },
+  })
+  expect(status.accountCheck).toContain('账号检查：正常')
+  expect(status.group).toBe('pending')
 })

@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  AGY_PATCHED_SHA256,
   AGY_SHA256,
   CRAG_GEMINI_PRODUCT,
   installGeminiPayload,
@@ -15,9 +16,14 @@ import {
 } from '../../src/lib/gemini/payload.mjs'
 import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
+  GEMINI_LICENSE_MESSAGES,
+  RECOVERABLE_GEMINI_SEAT_CODES,
   createGeminiCragSubscription,
   parseCragGeminiMachineCode,
+  probeCragGeminiCapabilities,
+  supportsCragGeminiWrapV2,
   verifyCragGeminiHostEntitlement,
   verifyCragGeminiSlotPermit,
 } from '../../src/lib/gemini/subscription.mjs'
@@ -61,7 +67,7 @@ function makeMachineCode(vmId, { product = CRAG_GEMINI_PRODUCT } = {}) {
   }
 }
 
-function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMINI_PRODUCT } = {}) {
+function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMINI_PRODUCT, version = 1 } = {}) {
   const c = JSON.parse(Buffer.from(machineCode.split('.')[1], 'base64url'))
   const ephemeral = crypto.generateKeyPairSync('x25519')
   const devPub = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: c.device_public_key }, format: 'jwk' })
@@ -78,7 +84,7 @@ function issuePermit(authority, machineCode, hostId, seat, { product = CRAG_GEMI
   cipher.setAAD(Buffer.from(`${c.vm_id}\0${c.machine_id_hash}\0${c.device_public_key}\0${authority.payloadKeyId}`))
   const ciphertext = Buffer.concat([cipher.update(authority.payloadKey), cipher.final()])
   const claims = {
-    version: 1,
+    version,
     product,
     host_id: hostId,
     seat,
@@ -170,9 +176,20 @@ test('CRAG encrypted craggemini payload verification rejects tampering, wrong is
   const authority = makeAuthority()
   const wrongAuthority = makeAuthority()
 
-  // Seed with exact AGY_SHA256 pin mismatch -> must fail on agy check.
-  const badAgy = seedCragGeminiPayloadDir(path.join(root, 'bad-agy'), authority)
-  await assert.rejects(() => verifyCragGeminiPayload(badAgy.dir, authority.publicPem), {
+  // Dynamic agy binding: a valid 64-hex digest (or a newer/patched agy binary on disk) is accepted
+  // while signed craggemini payload assets remain strictly pinned to manifest.json + Ed25519 signature.
+  const dynamicAgy = seedCragGeminiPayloadDir(path.join(root, 'dynamic-agy'), authority, {
+    agy: Buffer.from('newer-official-agy-1.5.20-binary'),
+    agyDigestOverride: AGY_SHA256,
+  })
+  const dynamicVerified = await verifyCragGeminiPayload(dynamicAgy.dir, authority.publicPem)
+  assert.equal(dynamicVerified.version, '0.3.0-rc.3')
+
+  // Malformed non-hex agy digest in manifest.json is still rejected.
+  const badAgyHex = seedCragGeminiPayloadDir(path.join(root, 'bad-agy-hex'), authority, {
+    agyDigestOverride: 'not-a-valid-sha256',
+  })
+  await assert.rejects(() => verifyCragGeminiPayload(badAgyHex.dir, authority.publicPem), {
     code: 'gemini_payload_invalid_manifest',
   })
 
@@ -183,6 +200,14 @@ test('CRAG encrypted craggemini payload verification rejects tampering, wrong is
   assert.equal(extracted.product, CRAG_GEMINI_PRODUCT)
   assert.equal(extracted.issuerId, authority.issuerId)
   assert.equal(extracted.payloadKeyId, authority.payloadKeyId)
+
+  // Seed with matching AGY_PATCHED_SHA256 pin -> also accepted as pinned agy 1.5.9 eligibility build.
+  const patchedRoot = path.join(root, 'patched-ok')
+  const { dir: patchedDir } = seedCragGeminiPayloadDir(patchedRoot, authority, {
+    agyDigestOverride: AGY_PATCHED_SHA256,
+  })
+  const patchedAuth = readCragGeminiPackageAuthority(patchedDir, authority.publicPem)
+  assert.equal(patchedAuth.issuerId, authority.issuerId)
 
   // Wrong issuer public key rejected.
   assert.throws(() => readCragGeminiPackageAuthority(okDir, wrongAuthority.publicPem), {
@@ -588,7 +613,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'oauth',
         models_discovered: true,
-        models: ['gemini-3-flash'],
+        models: ['gemini-3.8-flash-medium'],
         capabilities: ['streaming', 'native_tui'],
       },
     ],
@@ -601,7 +626,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'oauth',
         models_discovered: true,
-        models: ['gemini-3-flash'],
+        models: ['gemini-3.8-flash-medium'],
         capabilities: ['streaming', 'native_tui'],
       },
     ],
@@ -614,7 +639,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
         auth_state: 'authorized',
         auth_method: 'api_key',
         models_discovered: true,
-        models: ['gemini-2.5-pro'],
+        models: ['gemini-4-neon'],
         capabilities: ['streaming', 'full_gemini_api'],
       },
     ],
@@ -702,7 +727,11 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
   })
 
   // Scheduler before binding: OAuth model blocked with 403 license_required; api_key model STILL available!
-  const scheduler = createGeminiScheduler({ callHost, cragSubscription: subscription })
+  const scheduler = createGeminiScheduler({
+    callHost,
+    cragSubscription: subscription,
+    schedulerRuntime: createMockSchedulerRuntime(),
+  })
   const initialCatalog = await scheduler.catalog()
   assert.deepEqual(
     initialCatalog.accounts.map((a) => a.id),
@@ -711,7 +740,7 @@ test('end-to-end Gemini CRAG subscription: redeem, bind OAuth seat, skip api_key
   await assert.rejects(
     () =>
       scheduler.stream({
-        model: 'gemini-3-flash',
+        model: 'gemini-3.8-flash-medium',
         geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
       }),
     (err) => err.status === 403 && err.code === 'license_required',
@@ -938,6 +967,7 @@ test('auto-binds CRAGGemini seats on create, panel inventory reconcile, and sche
   const panel = createGeminiPanelHandler({
     json: (_res, status, payload) => responses.push({ status, payload }),
     readBody: async (req) => req.body,
+    projectRoot: root,
     proxyPool: () => ({
       snapshot: () => ({ proxies: [{ id: 'px-1', enabled: true, status: 'ok', owner_user_id: null }] }),
       getProxyByIdWithAuth: () => ({ url: 'socks5h://192.0.2.10:1080' }),
@@ -953,7 +983,11 @@ test('auto-binds CRAGGemini seats on create, panel inventory reconcile, and sche
   assert.equal(responses.pop().status, 200)
 
   // 2. Creating an OAuth env auto-binds seat #1 immediately
-  await panel({ method: 'POST', body: { name: 'Fresh OAuth', proxy_id: 'px-1' } }, res, '/api/panel/gemini/environments')
+  await panel(
+    { method: 'POST', body: { name: 'Fresh OAuth', proxy_id: 'px-1' } },
+    res,
+    '/api/panel/gemini/environments',
+  )
   const createdOAuth = responses.pop()
   assert.equal(createdOAuth.status, 200)
   assert.equal(createdOAuth.payload.data.crag_license.valid, true)
@@ -1010,7 +1044,11 @@ test('auto-binds CRAGGemini seats on create, panel inventory reconcile, and sche
     models_discovered: true,
     models: ['gemini-3-pro'],
   })
-  const scheduler = createGeminiScheduler({ callHost, cragSubscription: subscription })
+  const scheduler = createGeminiScheduler({
+    callHost,
+    cragSubscription: subscription,
+    schedulerRuntime: createMockSchedulerRuntime(),
+  })
   const catalog = await scheduler.catalog()
   assert.ok(catalog.accounts.some((a) => a.id === 'gemini-sched-oauth'))
   assert.equal(activePermits.get('gemini-sched-oauth'), 3)
@@ -1158,4 +1196,1116 @@ test('createGeminiCragSubscription defaults to https://www.vm2api.org/gemini and
   assert.equal(r2.status, 400)
   assert.equal(r2.payload.error.code, 'payload_key_unknown')
   assert.equal(fs.existsSync(path.join(dataDir, 'crag-gemini-subscription', 'public', 'sync-pending')), false)
+})
+
+test('verifyCragGeminiSlotPermit classifies payload_key_id drift as license_payload_key_mismatch', () => {
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const hostId = 'a'.repeat(64)
+  const permit = signToken(authority, 'CRAGS1', {
+    version: 1,
+    product: CRAG_GEMINI_PRODUCT,
+    host_id: hostId,
+    seat: 1,
+    vm_id: 'gemini-key-drift',
+    machine_id_hash: 'b'.repeat(64),
+    device_public_key: crypto.randomBytes(32).toString('base64url'),
+    payload_key_id: 'c'.repeat(64),
+    wrapped_key: {
+      ephemeral_public_key: crypto.randomBytes(32).toString('base64url'),
+      nonce: crypto.randomBytes(12).toString('base64url'),
+      ciphertext: crypto.randomBytes(32).toString('base64url'),
+      tag: crypto.randomBytes(16).toString('base64url'),
+    },
+  })
+  const entitlementClaims = {
+    version: 2,
+    product: CRAG_GEMINI_PRODUCT,
+    host_id: hostId,
+    revision: 1,
+    issued_at: now - 10,
+    expires_at: now + 3600,
+    slot_limit: 5,
+    roster: [{ seat: 1, permit_sha256: crypto.createHash('sha256').update(permit).digest('hex') }],
+  }
+  assert.throws(
+    () =>
+      verifyCragGeminiSlotPermit(permit, entitlementClaims, authority.publicKey, {
+        expectedHostId: hostId,
+        expectedVmId: 'gemini-key-drift',
+        expectedPayloadKeyId: authority.payloadKeyId,
+        now,
+      }),
+    { code: 'license_payload_key_mismatch' },
+  )
+})
+
+test('bindEnvironment retries with reissue: true on payload_key_conflict/host_binding_conflict and auto-heals recoverable license states', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-reissue-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '44444444444444444444444444444444\n')
+  const dataDir = path.join(root, 'data')
+
+  const envs = new Map([
+    [
+      'gemini-drift',
+      {
+        id: 'gemini-drift',
+        name: 'Payload Drift',
+        proxy_id: 'px-1',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        models_discovered: true,
+        models: ['gemini-3-pro'],
+        crag_license: {
+          product: CRAG_GEMINI_PRODUCT,
+          status: 'invalid',
+          valid: false,
+          seat_required: true,
+          code: 'license_payload_key_mismatch',
+        },
+      },
+    ],
+    [
+      'gemini-binding',
+      {
+        id: 'gemini-binding',
+        name: 'Device Drift',
+        proxy_id: 'px-1',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        models_discovered: true,
+        models: ['gemini-3-pro'],
+        crag_license: {
+          product: CRAG_GEMINI_PRODUCT,
+          status: 'invalid',
+          valid: false,
+          seat_required: true,
+          code: 'license_binding_mismatch',
+        },
+      },
+    ],
+  ])
+
+  const bindRequests = []
+  let revision = 1
+  const roster = []
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body)
+    if (String(url).endsWith('/redeem')) {
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision,
+        issued_at: now - 10,
+        expires_at: now + 86400,
+        slot_limit: 5,
+        roster: [],
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async json() {
+          return { ok: true, data: { entitlement: ent, slot_limit: 5, used_slots: 0, available_slots: 5 } }
+        },
+      }
+    }
+    if (String(url).endsWith('/bind')) {
+      bindRequests.push(body)
+      const parsed = parseCragGeminiMachineCode(body.machine_code)
+      if (!body.reissue) {
+        const conflict = parsed.vm_id === 'gemini-drift' ? 'payload_key_conflict' : 'host_binding_conflict'
+        return {
+          ok: false,
+          status: 409,
+          headers: new Map(),
+          async json() {
+            return { ok: false, error: { code: conflict } }
+          },
+        }
+      }
+      const seat = parsed.vm_id === 'gemini-drift' ? 1 : 2
+      const permit = signToken(authority, 'CRAGS1', {
+        version: 1,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        seat,
+        vm_id: parsed.vm_id,
+        machine_id_hash: parsed.machine_id_hash,
+        device_public_key: parsed.device_public_key,
+        payload_key_id: authority.payloadKeyId,
+        wrapped_key: {
+          ephemeral_public_key: crypto.randomBytes(32).toString('base64url'),
+          nonce: crypto.randomBytes(12).toString('base64url'),
+          ciphertext: crypto.randomBytes(32).toString('base64url'),
+          tag: crypto.randomBytes(16).toString('base64url'),
+        },
+      })
+      const sha = crypto.createHash('sha256').update(permit).digest('hex')
+      roster.push({ seat, permit_sha256: sha })
+      roster.sort((a, b) => a.seat - b.seat)
+      revision += 1
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision,
+        issued_at: now - 10,
+        expires_at: now + 86400,
+        slot_limit: 5,
+        roster,
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async json() {
+          return { ok: true, data: { seat, slot_permit: permit, entitlement: ent } }
+        },
+      }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+
+  const callHost = async (op, payload) => {
+    if (op === 'list') {
+      return {
+        payload_state: 'installed',
+        payload_mode: 'crag_subscription',
+        environments: [...envs.values()],
+      }
+    }
+    if (op === 'get') return envs.get(payload.id)
+    if (op === 'license-machine-code') {
+      return { machine_code: makeMachineCode(payload.id).machine_code }
+    }
+    if (op === 'license-activate') {
+      const env = envs.get(payload.id)
+      env.crag_license = {
+        product: CRAG_GEMINI_PRODUCT,
+        status: 'valid',
+        valid: true,
+        seat_required: true,
+        scope: 'host',
+        seat: payload.id === 'gemini-drift' ? 1 : 2,
+      }
+      return env.crag_license
+    }
+    return {}
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      publicKey: authority.publicKey,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost,
+    fetchImpl,
+    machineIdFile: machineIdPath,
+  })
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, payload) => ({ status, payload }),
+    readBody: async (req) => req.body,
+    cragSubscription: sub,
+    callHost,
+  })
+  const res = { setHeader() {} }
+  const voucher = `CRAGR1.${crypto.randomBytes(32).toString('base64url')}`
+  const redeemed = await panel(
+    { method: 'POST', body: { redemption_code: voucher } },
+    res,
+    '/api/panel/gemini/crag-subscription/redeem',
+  )
+  assert.equal(redeemed.status, 200)
+  assert.equal(redeemed.payload.data.active, true)
+  const listed = await panel({ method: 'GET', url: '/api/panel/gemini' }, res, '/api/panel/gemini')
+  assert.equal(listed.status, 200)
+  assert.equal(listed.payload.data.crag_subscription.used_slots, 2)
+  assert.equal(envs.get('gemini-drift').crag_license.valid, true)
+  assert.equal(envs.get('gemini-binding').crag_license.valid, true)
+  assert.equal(bindRequests.length, 4)
+  assert.equal(bindRequests[0].reissue, undefined)
+  assert.equal(bindRequests[1].reissue, true)
+  assert.equal(bindRequests[2].reissue, undefined)
+  assert.equal(bindRequests[3].reissue, true)
+})
+
+test('recover(), POST /crag-subscription/sync, and refreshExpiredEntitlement() clear stuck sync-pending and refresh stacked expiry', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-recover-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '55555555555555555555555555555555\n')
+  const dataDir = path.join(root, 'data')
+  const publicDir = path.join(dataDir, 'crag-gemini-subscription', 'public')
+
+  let remoteRevision = 1
+  let remoteExpiresAt = now - 60
+  let statusCalls = 0
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body)
+    if (String(url).endsWith('/redeem') || String(url).endsWith('/status')) {
+      if (String(url).endsWith('/status')) statusCalls += 1
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: remoteRevision,
+        issued_at: now - 3600,
+        expires_at: remoteExpiresAt,
+        slot_limit: 10,
+        roster: [],
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        async json() {
+          return { ok: true, data: { entitlement: ent, slot_limit: 10, used_slots: 0, available_slots: 10 } }
+        },
+      }
+    }
+    throw new Error(`unexpected url ${url}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      publicKey: authority.publicKey,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost: async () => ({ payload_state: 'installed', payload_mode: 'crag_subscription', environments: [] }),
+    fetchImpl,
+    machineIdFile: machineIdPath,
+  })
+  const voucher = `CRAGR1.${crypto.randomBytes(32).toString('base64url')}`
+  await sub.redeem(voucher)
+
+  // Simulate stacked voucher expiry rollover: local entitlement expired, remote now serves next grant.
+  remoteRevision = 2
+  remoteExpiresAt = now + 86400
+  const refreshed = await sub.refreshExpiredEntitlement()
+  assert.equal(refreshed.refreshed, true)
+  assert.equal(refreshed.status.active, true)
+  assert.equal(refreshed.status.revision, 2)
+
+  // Simulate leftover sync-pending marker from interrupted authority request.
+  fs.writeFileSync(path.join(publicDir, 'sync-pending'), 'pending\n')
+  assert.equal(sub.hasSyncPending(), true)
+  assert.equal((await sub.status()).active, false)
+  assert.equal((await sub.status()).sync_pending, true)
+
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, payload) => ({ status, payload }),
+    readBody: async (req) => req.body,
+    cragSubscription: sub,
+    callHost: async () => ({ payload_state: 'installed', payload_mode: 'crag_subscription', environments: [] }),
+  })
+  const res = { setHeader() {} }
+  const synced = await panel(
+    { method: 'POST', url: '/api/panel/gemini/crag-subscription/sync' },
+    res,
+    '/api/panel/gemini/crag-subscription/sync',
+  )
+  assert.equal(synced.status, 200)
+  assert.equal(synced.payload.data.sync_pending, false)
+  assert.equal(synced.payload.data.active, true)
+  assert.equal(sub.hasSyncPending(), false)
+  assert.ok(statusCalls >= 2)
+})
+
+test('createGeminiCragSubscription.recover() reconciles stale sync-pending and auto-rebinds license_binding_mismatch', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-recover-mismatch-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '44444444444444444444444444444444\n')
+
+  let revision = 1
+  const seatMap = new Map()
+  const buildH2 = (hostId) => {
+    const roster = [...seatMap.values()]
+      .sort((a, b) => a.seat - b.seat)
+      .map(({ seat, permitSha }) => ({ seat, permit_sha256: permitSha }))
+    return {
+      entitlement: signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: hostId,
+        revision,
+        issued_at: now - 60,
+        expires_at: now + 86400,
+        slot_limit: 5,
+        roster,
+      }),
+      revision,
+      slot_limit: 5,
+      used_slots: roster.length,
+      available_slots: 5 - roster.length,
+    }
+  }
+
+  let failRedeemOnce = false
+  const fetchImpl = async (url, options) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(options.body)
+    if (action === 'redeem') {
+      revision += 1
+      if (failRedeemOnce) {
+        failRedeemOnce = false
+        throw new Error('simulated network drop after authority commit')
+      }
+      return new Response(JSON.stringify({ ok: true, data: buildH2(body.host_id) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (action === 'status') {
+      return new Response(JSON.stringify({ ok: true, data: buildH2(body.host_id) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (action === 'bind') {
+      const identity = parseCragGeminiMachineCode(body.machine_code)
+      const seat = seatMap.size + 1
+      const permit = issuePermit(authority, body.machine_code, body.host_id, seat)
+      seatMap.set(identity.vm_id, { seat, permitCode: permit.code, permitSha: permit.permit_sha256 })
+      revision += 1
+      const h2 = buildH2(body.host_id)
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { entitlement: h2.entitlement, slot_permit: permit.code, seat },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    throw new Error(`unexpected action: ${action}`)
+  }
+
+  const machine = makeMachineCode('gemini-mismatch-1')
+  let activatedCode = null
+  const callHost = async (op, body) => {
+    if (op === 'get') {
+      return {
+        id: 'gemini-mismatch-1',
+        auth_method: 'oauth',
+        auth_state: 'authorized',
+        payload_mode: 'crag_subscription',
+        crag_license: activatedCode
+          ? { valid: true, seat: 1, seat_required: true }
+          : { valid: false, seat_required: true, code: 'license_binding_mismatch' },
+      }
+    }
+    if (op === 'license-machine-code') return { machine_code: machine.machine_code, vm_id: 'gemini-mismatch-1' }
+    if (op === 'license-activate') {
+      activatedCode = body.code
+      return { valid: true, seat: 1, seat_required: true }
+    }
+    throw new Error(`unexpected op: ${op}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost,
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  // 1. Simulate redeem transport failure leaving sync-pending on disk.
+  failRedeemOnce = true
+  const voucher = `CRAGR1.${crypto.randomBytes(32).toString('base64url')}`
+  await assert.rejects(() => sub.redeem(voucher), { code: 'gemini_subscription_authority_unavailable' })
+  assert.equal(sub.hasSyncPending(), true)
+
+  // 2. recover() reconciles with authority status, writes entitlement.code, and removes sync-pending.
+  const rec = await sub.recover()
+  assert.equal(rec.recovered, true)
+  assert.equal(sub.hasSyncPending(), false)
+  assert.equal(rec.status.active, true)
+
+  // 3. Reconcile auto-rebinds an environment stuck in license_binding_mismatch.
+  const res = await sub.reconcileEnvironmentSeats(
+    [
+      {
+        id: 'gemini-mismatch-1',
+        auth_method: 'oauth',
+        auth_state: 'authorized',
+        payload_mode: 'crag_subscription',
+        crag_license: { valid: false, seat_required: true, code: 'license_binding_mismatch' },
+      },
+    ],
+    { payloadMode: 'crag_subscription' },
+  )
+  assert.deepEqual(res.boundIds, ['gemini-mismatch-1'])
+  assert.ok(activatedCode?.startsWith('CRAGS1.'))
+})
+
+test('createGeminiCragSubscription status({ sync: true }) bootstraps direct-credited entitlement and binds local credential', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-direct-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '55555555555555555555555555555555\n')
+
+  let statusCalls = 0
+  let recoverCalls = 0
+  let boundCredential = null
+  const fetchImpl = async (url, options) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(options.body)
+    const auth = options.headers?.authorization || null
+    const h2 = signToken(authority, 'CRAGH2', {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: body.host_id,
+      revision: 1,
+      issued_at: now - 60,
+      expires_at: now + 86400,
+      slot_limit: 3,
+      roster: [],
+    })
+    if (action === 'status') {
+      statusCalls += 1
+      if (boundCredential && auth !== boundCredential) {
+        return new Response(JSON.stringify({ ok: false, error: { code: 'auth_forbidden' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { entitlement: h2, revision: 1, slot_limit: 3, used_slots: 0, available_slots: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (action === 'recover') {
+      recoverCalls += 1
+      assert.ok(auth?.startsWith('Bearer '))
+      assert.equal(body.entitlement, h2)
+      boundCredential = auth
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { entitlement: h2, revision: 1, slot_limit: 3, used_slots: 0, available_slots: 3 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    throw new Error(`unexpected action: ${action}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost: async () => ({}),
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  // Fresh host with no local credential or entitlement pulls direct-credited CRAGH2 and binds credential.
+  const synced = await sub.status({ sync: true })
+  assert.equal(synced.active, true)
+  assert.equal(synced.slot_limit, 3)
+  assert.equal(statusCalls, 1)
+  assert.equal(recoverCalls, 1)
+  assert.ok(boundCredential)
+
+  // Subsequent sync uses the bound credential cleanly.
+  const again = await sub.status({ sync: true })
+  assert.equal(again.active, true)
+  assert.equal(statusCalls, 2)
+  assert.equal(recoverCalls, 1)
+})
+
+test('redeem auto-materializes staged payload via ensure-payload when share/gemini/current is absent', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-ensure-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n')
+
+  const targetPayloadDir = path.join(root, 'share', 'gemini', 'current')
+  let ensureCalls = 0
+  const callHost = async (op) => {
+    if (op === 'ensure-payload') {
+      ensureCalls += 1
+      const { dir } = seedCragGeminiPayloadDir(path.join(root, 'staged'), authority, { agyDigestOverride: AGY_SHA256 })
+      fs.mkdirSync(path.dirname(targetPayloadDir), { recursive: true })
+      fs.cpSync(dir, targetPayloadDir, { recursive: true })
+      return { version: '0.4.13', payload_state: 'installed', payload_mode: 'crag_subscription' }
+    }
+    throw new Error(`unexpected host op: ${op}`)
+  }
+
+  const fetchImpl = async (url, options) => {
+    const action = url.split('/').pop()
+    assert.equal(action, 'redeem')
+    const body = JSON.parse(options.body)
+    assert.equal(body.issuer_public_key_id, authority.issuerId)
+    assert.equal(body.payload_key_id, authority.payloadKeyId)
+    const h2 = signToken(authority, 'CRAGH2', {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: body.host_id,
+      revision: 1,
+      issued_at: now - 60,
+      expires_at: now + 7 * 86400,
+      slot_limit: 10,
+      roster: [],
+    })
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        data: { entitlement: h2, revision: 1, slot_limit: 10, used_slots: 0, available_slots: 10 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    publicKeyPem: authority.publicPem,
+    callHost,
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  // Before redeem, share/gemini/current does not exist yet (install_on_create).
+  assert.equal(fs.existsSync(targetPayloadDir), false)
+  const before = await sub.status()
+  assert.equal(before.configured, false)
+
+  // Redeem triggers ensure-payload once, materializes current, and succeeds.
+  const voucher = `CRAGR1.${'A'.repeat(43)}`
+  const redeemed = await sub.redeem(voucher)
+  assert.equal(ensureCalls, 1)
+  assert.equal(redeemed.configured, true)
+  assert.equal(redeemed.active, true)
+  assert.equal(redeemed.slot_limit, 10)
+  assert.equal(redeemed.available_slots, 10)
+})
+
+test('createGeminiCragSubscription supports orders, claimByOrder collision auto-rebuild, migrate, renewalProof, redeem recovery, and panel routes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-full-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '11223344556677881122334455667788\n')
+
+  const collidedHostId = sha256('crag-gemini-host-v1:11223344556677881122334455667788')
+  const fromUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const expectedFromHostId = sha256('crag-gemini-host-v1:aaaaaaaabbbbccccddddeeeeeeeeeeee')
+  const orderId = crypto.randomUUID()
+  const reqUuid = crypto.randomUUID()
+
+  let revision = 0
+  let validCredential = null
+  let forceForbiddenOnce = false
+  const actions = []
+
+  const buildH2 = (hostId, slotLimit = 10) => {
+    revision += 1
+    const claims = {
+      version: 2,
+      product: CRAG_GEMINI_PRODUCT,
+      host_id: hostId,
+      revision,
+      issued_at: now - 60,
+      expires_at: now + 30 * 86400,
+      slot_limit: slotLimit,
+      roster: [],
+    }
+    return {
+      entitlement: signToken(authority, 'CRAGH2', claims),
+      expires_at: claims.expires_at,
+      slot_limit: slotLimit,
+      revision,
+      used_slots: 0,
+      available_slots: slotLimit,
+    }
+  }
+
+  const fetchImpl = async (url, options) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(options.body)
+    const auth = options.headers?.authorization || null
+    actions.push({ action, body, auth })
+
+    if (action === 'redeem') {
+      if (body.host_id === collidedHostId) {
+        return new Response(JSON.stringify({ ok: false, error: { code: 'auth_forbidden' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'x-request-id': reqUuid },
+        })
+      }
+      if (forceForbiddenOnce) {
+        forceForbiddenOnce = false
+        return new Response(JSON.stringify({ ok: false, error: { code: 'auth_forbidden' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'x-request-id': reqUuid },
+        })
+      }
+      validCredential = auth
+      return Response.json({ ok: true, data: buildH2(body.host_id, 20) })
+    }
+    if (action === 'recover') {
+      assert.ok(auth?.startsWith('Bearer '))
+      assert.ok(typeof body.entitlement === 'string' && body.entitlement.startsWith('CRAGH2.'))
+      validCredential = auth
+      return Response.json({ ok: true, data: { recovered: true } })
+    }
+    if (action === 'claim-by-order') {
+      if (body.host_id === collidedHostId) {
+        return new Response(JSON.stringify({ ok: false, error: { code: 'auth_forbidden' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'x-request-id': reqUuid },
+        })
+      }
+      assert.equal(body.order_id, orderId)
+      validCredential = auth
+      return Response.json({ ok: true, data: buildH2(body.host_id, 10) })
+    }
+    if (action === 'orders') {
+      return Response.json({
+        ok: true,
+        data: {
+          host_id: body.host_id,
+          product: CRAG_GEMINI_PRODUCT,
+          orders: [
+            {
+              order_id: orderId,
+              sku: 'gemini-monthly',
+              order_kind: 'new',
+              payment_method: 'alipay',
+              amount_minor: 9900,
+              months: 1,
+              slot_limit: 10,
+              paid_at: now - 100,
+              expires_at: now + 30 * 86400,
+              status: 'active',
+              active: true,
+            },
+          ],
+          vouchers: [],
+          total: 1,
+          limit: body.limit,
+          offset: body.offset,
+        },
+      })
+    }
+    if (action === 'migrate') {
+      // crag-auth HostMigrateRequest uses #[serde(deny_unknown_fields)] — no host_id field!
+      assert.equal('host_id' in body, false)
+      assert.equal(body.from_host_id, expectedFromHostId)
+      assert.equal(body.proof_order_id, orderId)
+      return Response.json({
+        ok: true,
+        data: {
+          from_host_id: body.from_host_id,
+          to_host_id: body.to_host_id,
+          migrated_vouchers: 1,
+          migrated_orders: 1,
+          rights: buildH2(body.to_host_id, 10),
+        },
+      })
+    }
+    if (action === 'renewal-proof') {
+      assert.equal(auth, validCredential)
+      return Response.json({ ok: true, data: { proof: 'CRAGRP1.payload.signature' } })
+    }
+    throw new Error(`unexpected action: ${action}`)
+  }
+
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir: path.join(root, 'data'),
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    callHost: async () => ({}),
+    fetchImpl,
+    origin: 'http://127.0.0.1:18790',
+    machineIdFile: machineIdPath,
+  })
+
+  const responses = []
+  const json = (_res, status, payload) => responses.push({ status, payload })
+  const res = { setHeader() {} }
+  const panel = createGeminiPanelHandler({
+    json,
+    readBody: async (req) => req.body,
+    proxyPool: () => null,
+    cragSubscription: sub,
+    callHost: async () => ({}),
+    publicBaseUrl: 'https://panel.example.test',
+  })
+  const makeReq = (method, body = {}, headers = {}) => ({
+    method,
+    body,
+    headers: {
+      host: 'panel.example.test',
+      origin: 'https://panel.example.test',
+      'sec-fetch-site': 'same-origin',
+      ...headers,
+    },
+  })
+
+  // 1. purchaseDeviceId pins host_id
+  assert.equal(sub.purchaseDeviceId(), collidedHostId)
+
+  // 2. Redeem on a collided host_id surfaces details.recovery === 'host_id_collision' + request ID
+  const voucher = `CRAGR1.${crypto.randomBytes(32).toString('base64url')}`
+  await panel(makeReq('POST', { redemption_code: voucher }), res, '/api/panel/gemini/crag-subscription/redeem')
+  const collisionResp = responses.pop()
+  assert.equal(collisionResp.status, 403)
+  assert.equal(collisionResp.payload.error.code, 'auth_forbidden')
+  assert.equal(collisionResp.payload.error.details.recovery, 'host_id_collision')
+  assert.equal(collisionResp.payload.error.details.authority_request_id, reqUuid)
+
+  // 3. Cross-origin POST to claim-by-order is rejected when publicBaseUrl is configured
+  await panel(
+    makeReq('POST', { order_id: orderId }, { origin: 'https://evil.example.test', 'sec-fetch-site': 'cross-site' }),
+    res,
+    '/api/panel/gemini/crag-subscription/claim-by-order',
+  )
+  assert.equal(responses.pop().status, 403)
+
+  // 4. claim-by-order auto-rebuilds host identity once on host_id_collision and activates subscription!
+  await panel(makeReq('POST', { order_id: orderId }), res, '/api/panel/gemini/crag-subscription/claim-by-order')
+  const claimed = responses.pop()
+  assert.equal(claimed.status, 200)
+  assert.equal(claimed.payload.data.active, true)
+  assert.notEqual(claimed.payload.data.host_id, collidedHostId)
+  const rebuiltHostId = claimed.payload.data.host_id
+
+  // 5. Subsequent redeem with stale credential auto-recovers via /recover + retries once!
+  forceForbiddenOnce = true
+  const stacked = await sub.redeemRenewal(`CRAGR1.${crypto.randomBytes(32).toString('base64url')}`)
+  assert.equal(stacked.active, true)
+  assert.equal(stacked.slot_limit, 20)
+  assert.ok(actions.some((entry) => entry.action === 'recover'))
+
+  // 6. renewalProof succeeds with the recovered credential
+  assert.equal(await sub.renewalProof(), 'CRAGRP1.payload.signature')
+
+  // 7. GET /orders returns cloud orders ledger
+  await panel(
+    { method: 'GET', url: '/api/panel/gemini/crag-subscription/orders?limit=20&offset=0', headers: {} },
+    res,
+    '/api/panel/gemini/crag-subscription/orders',
+  )
+  const listed = responses.pop()
+  assert.equal(listed.status, 200)
+  assert.equal(listed.payload.data.product, CRAG_GEMINI_PRODUCT)
+  assert.equal(listed.payload.data.orders.length, 1)
+  assert.equal(listed.payload.data.orders[0].order_id, orderId)
+
+  // 8. POST /migrate hashes UUID with crag-gemini-host-v1: and omits stray host_id
+  await panel(
+    makeReq('POST', { from_host_id: fromUuid, proof: orderId }),
+    res,
+    '/api/panel/gemini/crag-subscription/migrate',
+  )
+  const migrated = responses.pop()
+  assert.equal(migrated.status, 200)
+  assert.equal(migrated.payload.data.from_host_id, expectedFromHostId)
+  assert.equal(migrated.payload.data.to_host_id, rebuiltHostId)
+  assert.equal(migrated.payload.data.migrated_orders, 1)
+
+  // 9. POST /rebuild-identity rotates host_id and clears local entitlement
+  await panel(makeReq('POST', {}), res, '/api/panel/gemini/crag-subscription/rebuild-identity')
+  const rotated = responses.pop()
+  assert.equal(rotated.status, 200)
+  assert.equal(rotated.payload.data.active, false)
+  assert.notEqual(rotated.payload.data.host_id, rebuiltHostId)
+
+  // 10. Same-origin CSRF check is enforced even when publicBaseUrl is unset (null)
+  const panelNoBase = createGeminiPanelHandler({
+    json,
+    readBody: async (req) => req.body,
+    proxyPool: () => null,
+    cragSubscription: sub,
+    callHost: async () => ({}),
+  })
+  await panelNoBase(
+    makeReq('POST', {}, { origin: 'https://sibling.example.test', 'sec-fetch-site': 'same-site' }),
+    res,
+    '/api/panel/gemini/crag-subscription/rebuild-identity',
+  )
+  const csrfBlocked = responses.pop()
+  assert.equal(csrfBlocked.status, 403)
+  assert.equal(csrfBlocked.payload.error.code, 'crag_subscription_origin_denied')
+})
+
+test('verifyCragGeminiSlotPermit accepts v1 and v2 permits and rejects unsupported versions', () => {
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const hostId = 'd'.repeat(64)
+  const vmId = 'gemini-wrap-v2'
+  const machine = makeMachineCode(vmId)
+
+  const permitV1 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 1 })
+  const permitV2 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 2 })
+  const permitV0 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 0 })
+  const permitV3 = issuePermit(authority, machine.machine_code, hostId, 1, { version: 3 })
+  const permitStr = issuePermit(authority, machine.machine_code, hostId, 1, { version: '2' })
+
+  const makeH2 = (permit) => ({
+    version: 2,
+    product: CRAG_GEMINI_PRODUCT,
+    host_id: hostId,
+    revision: 1,
+    issued_at: now - 10,
+    expires_at: now + 3600,
+    slot_limit: 2,
+    roster: [{ seat: 1, permit_sha256: permit.permit_sha256 }],
+  })
+
+  const v1Ok = verifyCragGeminiSlotPermit(permitV1.code, makeH2(permitV1), authority.publicKey, {
+    expectedHostId: hostId,
+    expectedVmId: vmId,
+    expectedPayloadKeyId: authority.payloadKeyId,
+    now,
+  })
+  assert.equal(v1Ok.permit.version, 1)
+  assert.equal(v1Ok.permit.seat, 1)
+
+  const v2Ok = verifyCragGeminiSlotPermit(permitV2.code, makeH2(permitV2), authority.publicKey, {
+    expectedHostId: hostId,
+    expectedVmId: vmId,
+    expectedPayloadKeyId: authority.payloadKeyId,
+    now,
+  })
+  assert.equal(v2Ok.permit.version, 2)
+  assert.equal(v2Ok.permit.seat, 1)
+
+  for (const bad of [permitV0, permitV3, permitStr]) {
+    assert.throws(
+      () =>
+        verifyCragGeminiSlotPermit(bad.code, makeH2(bad), authority.publicKey, {
+          expectedHostId: hostId,
+          expectedVmId: vmId,
+          expectedPayloadKeyId: authority.payloadKeyId,
+          now,
+        }),
+      { code: 'license_invalid' },
+    )
+  }
+})
+
+test('bindEnvironment probes craggemini --license-capabilities and sends x-crag-wrap: 2 only when wrap_profiles includes 2', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-crag-wrap-v2-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const authority = makeAuthority()
+  const now = Math.floor(Date.now() / 1000)
+  const machineIdPath = path.join(root, 'machine-id')
+  fs.writeFileSync(machineIdPath, '55555555555555555555555555555555\n')
+  const dataDir = path.join(root, 'data')
+
+  // Unit-check supportsCragGeminiWrapV2 & probeCragGeminiCapabilities fail-safe behavior.
+  assert.equal(
+    supportsCragGeminiWrapV2({
+      product: CRAG_GEMINI_PRODUCT,
+      host_subscription: 2,
+      entitlement_versions: [1, 2, 3],
+      wrap_profiles: [1, 2],
+    }),
+    true,
+  )
+  assert.equal(
+    supportsCragGeminiWrapV2({ product: CRAG_GEMINI_PRODUCT, host_subscription: 2, entitlement_versions: [1, 2, 3] }),
+    false,
+  )
+  assert.equal(supportsCragGeminiWrapV2({ product: 'crag-v2', wrap_profiles: [1, 2] }), false)
+  assert.equal(supportsCragGeminiWrapV2({ product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, '2'] }), false)
+  assert.equal(
+    await probeCragGeminiCapabilities('/nonexistent/craggemini', {
+      execFileImpl: async () => {
+        throw new Error('ENOENT')
+      },
+    }),
+    null,
+  )
+  assert.deepEqual(
+    await probeCragGeminiCapabilities('/opt/craggemini', {
+      execFileImpl: async (_bin, args) => {
+        assert.deepEqual(args, ['--license-capabilities'])
+        return { stdout: JSON.stringify({ product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] }) }
+      },
+    }),
+    { product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] },
+  )
+
+  const machine = makeMachineCode('gemini-wrap-slot')
+  const observedBindHeaders = []
+  let capsResponse = { product: CRAG_GEMINI_PRODUCT, host_subscription: 2, entitlement_versions: [1, 2, 3] }
+  let conflictOnce = false
+  let revision = 1
+
+  const fetchImpl = async (url, opts) => {
+    const action = url.split('/').pop()
+    const body = JSON.parse(opts.body)
+    if (action === 'redeem') {
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: revision++,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        slot_limit: 2,
+        roster: [],
+      })
+      return new Response(JSON.stringify({ ok: true, data: { entitlement: ent } }), { status: 200 })
+    }
+    if (action === 'bind') {
+      observedBindHeaders.push({
+        wrap: opts.headers['x-crag-wrap'] ?? null,
+        reissue: Boolean(body.reissue),
+      })
+      if (conflictOnce && !body.reissue) {
+        conflictOnce = false
+        return new Response(JSON.stringify({ ok: false, error: { code: 'payload_key_conflict' } }), { status: 409 })
+      }
+      const wrapHeader = opts.headers['x-crag-wrap']
+      const version = wrapHeader === '2' ? 2 : 1
+      const permit = issuePermit(authority, body.machine_code, body.host_id, 1, { version })
+      const ent = signToken(authority, 'CRAGH2', {
+        version: 2,
+        product: CRAG_GEMINI_PRODUCT,
+        host_id: body.host_id,
+        revision: revision++,
+        issued_at: now - 10,
+        expires_at: now + 3600,
+        slot_limit: 2,
+        roster: [{ seat: 1, permit_sha256: permit.permit_sha256 }],
+      })
+      return new Response(JSON.stringify({ ok: true, data: { seat: 1, slot_permit: permit.code, entitlement: ent } }), {
+        status: 200,
+      })
+    }
+    throw new Error(`unexpected authority action: ${action}`)
+  }
+
+  const activatedCodes = []
+  const sub = createGeminiCragSubscription({
+    projectRoot: root,
+    dataDir,
+    resolveAuthority: () => ({
+      product: CRAG_GEMINI_PRODUCT,
+      publicKey: authority.publicKey,
+      publicKeyBytes: authority.publicBytes,
+      issuerId: authority.issuerId,
+      payloadKeyId: authority.payloadKeyId,
+    }),
+    probeCapabilities: async () => {
+      if (capsResponse instanceof Error) throw capsResponse
+      return capsResponse
+    },
+    callHost: async (op, params) => {
+      if (op === 'get') return { id: params.id, auth_method: 'oauth', auth_state: 'authorized' }
+      if (op === 'license-machine-code') return { machine_code: machine.machine_code }
+      if (op === 'license-activate') {
+        activatedCodes.push(params.code)
+        return { valid: true, seat: 1, status: 'valid' }
+      }
+      throw new Error(`unexpected host op: ${op}`)
+    },
+    fetchImpl,
+    machineIdFile: machineIdPath,
+  })
+
+  await sub.redeem(`CRAGR1.${crypto.randomBytes(32).toString('base64url')}`)
+
+  // 1) Legacy 0.5.x capabilities (no wrap_profiles): omits x-crag-wrap and activates v1 permit.
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: null, reissue: false })
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 1)
+
+  // 2) Upgraded 0.6.0 capabilities (wrap_profiles: [1, 2]): sends x-crag-wrap: 2 on initial bind and reissue retry, accepts v2 permit.
+  capsResponse = {
+    product: CRAG_GEMINI_PRODUCT,
+    host_subscription: 2,
+    entitlement_versions: [1, 2, 3],
+    wrap_profiles: [1, 2],
+  }
+  conflictOnce = true
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.slice(-2), [
+    { wrap: '2', reissue: false },
+    { wrap: '2', reissue: true },
+  ])
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 2)
+
+  // 3) Probe error fails safe to legacy v1 (omits x-crag-wrap header).
+  capsResponse = new Error('probe failed')
+  await sub.bindEnvironment('gemini-wrap-slot')
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: null, reissue: false })
+  assert.equal(JSON.parse(Buffer.from(activatedCodes.at(-1).split('.')[1], 'base64url')).version, 1)
+
+  // 4) license_format_superseded is mapped by checkAdmission and auto-healed by ensureEnvironmentSeat.
+  assert.ok(RECOVERABLE_GEMINI_SEAT_CODES.has('license_format_superseded'))
+  assert.ok(typeof GEMINI_LICENSE_MESSAGES.license_format_superseded === 'string')
+  const supersededEnv = {
+    id: 'gemini-wrap-slot',
+    auth_method: 'oauth',
+    auth_state: 'authorized',
+    payload_mode: 'crag_subscription',
+    crag_license: { valid: false, seat_required: true, code: 'license_format_superseded' },
+  }
+  const adm = sub.checkAdmission(supersededEnv, { payloadMode: 'crag_subscription' })
+  assert.equal(adm.ok, false)
+  assert.equal(adm.status, 403)
+  assert.equal(adm.code, 'license_format_superseded')
+
+  capsResponse = { product: CRAG_GEMINI_PRODUCT, wrap_profiles: [1, 2] }
+  const healed = await sub.ensureEnvironmentSeat('gemini-wrap-slot', {
+    env: supersededEnv,
+    payloadMode: 'crag_subscription',
+  })
+  assert.equal(healed.attempted, true)
+  assert.equal(healed.bound, true)
+  assert.deepEqual(observedBindHeaders.at(-1), { wrap: '2', reissue: false })
 })

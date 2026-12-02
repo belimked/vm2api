@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RiskAuditPolicy } from '@/types/panel-routing'
-import { Check, ChevronsUpDown, Plus, X } from 'lucide-react'
+import { ArrowRight, Check, ChevronsUpDown, Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -26,8 +26,8 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
-import { vmPoolsQueryOptions } from '@/features/keys/vm-pools-card'
 import { modelsQueryOptions } from '@/features/models/queries'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { Group, ToggleItem, ToggleList } from './blocks'
 import {
   endpointOptions,
@@ -80,7 +80,10 @@ export function RiskPolicyForm({
 }) {
   const [draft, setDraft] = useState(value)
   const isRouting = section === 'jev'
-  const pools = useQuery({ ...vmPoolsQueryOptions(), enabled: isRouting })
+  const pools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: isRouting,
+  })
   const endpoints = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isRouting,
@@ -100,7 +103,7 @@ export function RiskPolicyForm({
   const validSteps = draft.ban_steps.every(
     (minutes, index, steps) =>
       index === steps.length - 1 ||
-      (minutes > 0 && (index === 0 || minutes > steps[index - 1]))
+      (minutes > 0 && (index === 0 || minutes >= steps[index - 1]))
   )
   const validMargins = draft.model_margin <= draft.route_margin
   const validTools = draft.blocked_tools.every((rule) => rule.message.trim())
@@ -141,12 +144,12 @@ export function RiskPolicyForm({
           {isRouting ? (
             <Group
               title='降级目标'
-              hint='账号池用于 OAuth 槽位，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
+              hint='分组池用于 OAuth 槽位与统一调度成员，API 渠道用于 API 密钥。模型优先判定；仍受同平台及密钥授权限制。'
             >
               <div className='grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-3'>
                 <PolicyPicker
-                  label='降级账号池（分组）'
-                  options={poolOptions(pools.data?.pools ?? [])}
+                  label='降级分组池'
+                  options={poolOptions(pools.data ?? [])}
                   value={draft.downgrade_pool}
                   onChange={(next) => change('downgrade_pool', next)}
                   loading={pools.isPending}
@@ -209,19 +212,54 @@ export function RiskPolicyForm({
             <>
               <Group
                 title='分级封禁'
-                hint='按违规次数从短到长；最后一级为永久。会话始终单独封禁。'
+                hint='按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 10 分钟；非永久拦截返回 429 伪装负载，永久封禁返回 400。'
                 action={
                   <Button
                     type='button'
                     size='sm'
                     variant='ghost'
                     className='cursor-pointer'
-                    onClick={() => change('ban_steps', [10, 1440, 0])}
+                    onClick={() => change('ban_steps', [10, 10, 0])}
                   >
                     恢复默认阶梯
                   </Button>
                 }
               >
+                <div
+                  aria-label='当前分级封禁阶梯预览'
+                  className='flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--hairline)] bg-muted/25 px-3 py-2 text-xs'
+                >
+                  {draft.ban_steps.map((minutes, index) => {
+                    const isPermanent = index === draft.ban_steps.length - 1
+                    const label = isPermanent
+                      ? '永久封禁'
+                      : minutes >= 1440 && minutes % 1440 === 0
+                        ? `${minutes / 1440} 天`
+                        : minutes >= 60 && minutes % 60 === 0
+                          ? `${minutes / 60} 小时`
+                          : `${minutes} 分钟`
+                    return (
+                      <div key={index} className='flex items-center gap-1.5'>
+                        {index > 0 ? (
+                          <ArrowRight
+                            aria-hidden='true'
+                            className='size-3 text-muted-foreground/60'
+                          />
+                        ) : null}
+                        <span
+                          className={
+                            isPermanent
+                              ? 'rounded-md bg-[var(--status-bad-bg)] px-2 py-0.5 font-medium text-[var(--status-bad)] tabular-nums'
+                              : 'rounded-md bg-[var(--status-warn-bg)] px-2 py-0.5 font-medium text-[var(--status-warn)] tabular-nums'
+                          }
+                        >
+                          第 {index + 1} 次 · {label}
+                          {!isPermanent ? ' (429)' : ''}
+                        </span>
+                      </div>
+                    )
+                  })}
+                </div>
                 <div className='grid items-start gap-3 sm:grid-cols-2 xl:grid-cols-3'>
                   {draft.ban_steps.slice(0, -1).map((minutes, index) => (
                     <div key={index} className='flex min-w-0 items-end gap-1'>
@@ -265,7 +303,7 @@ export function RiskPolicyForm({
                 </div>
                 {!validSteps && (
                   <p className='text-xs text-destructive' role='alert'>
-                    封禁时长必须逐级增加。
+                    封禁时长不能小于上一级。
                   </p>
                 )}
                 <Button
@@ -358,7 +396,7 @@ export function RiskPolicyForm({
                 <ToggleList>
                   <ToggleItem
                     label='拦截改写或绕过'
-                    desc='命中后返回 400 并计入封禁。关闭后这类请求继续走后续关卡。'
+                    desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
                   >
                     <Switch
                       checked={draft.block_system_prompt_rewrite !== false}

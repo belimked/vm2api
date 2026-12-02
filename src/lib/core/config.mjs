@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { hashKey } from './security.mjs'
-import { atomicWriteJson } from '../vm/vm-file.mjs'
 import { loadDistillRules } from './distill-detect.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -198,6 +197,12 @@ function snapshotVm(vm, project) {
   }
 }
 
+function parseNonNegativeEnv(raw, fallback) {
+  if (raw == null || String(raw).trim() === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
 export function loadConfig() {
   const keyFile = path.join(ROOT, 'config', 'test.key')
   const apiKey =
@@ -238,8 +243,9 @@ export function loadConfig() {
       stream_idle_timeout_ms: streamIdleTimeoutMs(),
       stream_keepalive_ms: Number(process.env.KIN_STREAM_KEEPALIVE || 10000),
       queue_keepalive_delay_ms: queueKeepaliveDelayMs(null),
-      rate_capacity: Number(process.env.KIN_RATE_CAP || 60),
-      rate_refill: Number(process.env.KIN_RATE_REFILL || 1),
+      rate_capacity: parseNonNegativeEnv(process.env.KIN_RATE_CAP, 60),
+      rate_refill: parseNonNegativeEnv(process.env.KIN_RATE_REFILL, 1),
+      rate_capacity_explicit: process.env.KIN_RATE_CAP != null && String(process.env.KIN_RATE_CAP).trim() !== '',
     },
     // Admin/status snapshot of the *active* VM only.
     // Inference must use buildExecutionContext() — never this object.
@@ -264,7 +270,7 @@ function loadInterceptRules(file) {
   }
 }
 
-export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
+function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
   if (!cfg) return cfg
   const root = projectRoot || path.dirname(path.dirname(cfg.vm?.path || '')) || ''
   cfg.vm = snapshotVm(vm, root)
@@ -274,15 +280,4 @@ export function hydrateVmCfg(cfg, vm, projectRoot = cfg.paths?.project) {
 export function reloadActiveVm(cfg) {
   const project = cfg.paths.project
   return hydrateVmCfg(cfg, readActiveVmRecord(project), project)
-}
-
-export function saveVmPatch(vmPath, patch) {
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  Object.assign(vm, patch)
-  if (patch.claude_code_version) {
-    vm.claude_code_version = patch.claude_code_version
-    vm.claude_code_updated_at = new Date().toISOString()
-  }
-  atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  return vm
 }

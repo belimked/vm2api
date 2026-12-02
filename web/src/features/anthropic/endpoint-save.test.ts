@@ -3,9 +3,14 @@ import {
   DEFAULT_URL,
   API_DEFAULTS,
   DIRECT,
+  activeKeyCooldowns,
   draftFromStored,
+  endpointBodyPolicyRequest,
   endpointModelRequest,
   endpointSaveRequest,
+  formatRemainingCooldown,
+  parseCooldownUntilMs,
+  patchCachedApiEndpoint,
 } from './endpoint-save'
 
 const stored = draftFromStored({
@@ -163,22 +168,64 @@ describe('anthropic console endpoint save', () => {
   })
 
   it('saves body policy on creation and sends only changed stored values', () => {
-    const row = draftFromStored({ id: 'policy', body_policy: 'caller' })
-    expect(row.bodyPolicy).toBe('caller')
+    const row = draftFromStored({ id: 'policy', body_policy: 'persona' })
+    expect(row.bodyPolicy).toBe('persona')
     expect(endpointSaveRequest(row, 'm').body).not.toHaveProperty('body_policy')
     expect(
-      endpointSaveRequest({ ...row, bodyPolicy: 'persona' }, 'm').body
-    ).toMatchObject({ body_policy: 'persona' })
-    expect(
-      endpointSaveRequest({ ...stored, bodyPolicy: 'caller' }, 'm').body
+      endpointSaveRequest({ ...row, bodyPolicy: 'caller' }, 'm').body
     ).toMatchObject({ body_policy: 'caller' })
     expect(
-      endpointSaveRequest({ ...row, storedId: undefined }, 'm').body
+      endpointSaveRequest({ ...stored, bodyPolicy: 'persona' }, 'm').body
+    ).toMatchObject({ body_policy: 'persona' })
+    expect(endpointSaveRequest(stored, 'm').body).not.toHaveProperty(
+      'body_policy'
+    )
+    expect(
+      endpointSaveRequest({ ...stored, storedId: undefined }, 'm').body
     ).toMatchObject({ body_policy: 'caller' })
   })
 
-  it('defaults body policy to persona and keeps OpenAI endpoints out of it', () => {
-    expect(draftFromStored({ id: 'plain' }).bodyPolicy).toBe('persona')
+  it('defaults body policy to caller, builds single-field toggle PATCH, and keeps OpenAI endpoints out of it', () => {
+    expect(draftFromStored({ id: 'plain' }).bodyPolicy).toBe('caller')
+    expect(endpointBodyPolicyRequest('ep_1', 'persona')).toEqual({
+      method: 'PATCH',
+      path: '/api/panel/api-endpoints/ep_1',
+      body: { body_policy: 'persona' },
+    })
+    expect(endpointBodyPolicyRequest('ep 1', 'caller')).toEqual({
+      method: 'PATCH',
+      path: '/api/panel/api-endpoints/ep%201',
+      body: { body_policy: 'caller' },
+    })
+    expect(
+      patchCachedApiEndpoint(
+        {
+          items: [
+            { id: 'ep_1', body_policy: 'caller' },
+            { id: 'ep_2', body_policy: 'persona' },
+          ],
+          presets: [],
+        },
+        { id: 'ep_1', body_policy: 'persona' }
+      )
+    ).toEqual({
+      items: [
+        { id: 'ep_1', body_policy: 'persona' },
+        { id: 'ep_2', body_policy: 'persona' },
+      ],
+      presets: [],
+    })
+    expect(
+      patchCachedApiEndpoint(
+        { items: [{ id: 'ep_1', body_policy: 'caller' }] },
+        { id: 'ep_new', body_policy: 'caller' }
+      )
+    ).toEqual({
+      items: [
+        { id: 'ep_1', body_policy: 'caller' },
+        { id: 'ep_new', body_policy: 'caller' },
+      ],
+    })
     const oai = draftFromStored({
       id: 'oai',
       protocol: 'openai',
@@ -245,5 +292,48 @@ describe('anthropic console endpoint save', () => {
       api_key_entries: [{ id: 'ek_gem_2' }],
     })
     expect(customBearer.authScheme).toBe('authorization_bearer')
+  })
+
+  it('parses and formats read-only key cooldown_until badges while ignoring expired or disabled keys', () => {
+    const now = Date.parse('2026-12-01T04:00:00.000Z')
+    expect(parseCooldownUntilMs('2026-12-01T04:00:45.000Z')).toBe(now + 45_000)
+    expect(parseCooldownUntilMs(now + 90_000)).toBe(now + 90_000)
+    expect(parseCooldownUntilMs('')).toBeNull()
+    expect(parseCooldownUntilMs(null)).toBeNull()
+    expect(formatRemainingCooldown(now + 45_000, now)).toBe('45 秒后恢复')
+    expect(formatRemainingCooldown(now + 120_000, now)).toBe('约 2 分钟后恢复')
+
+    const draft = draftFromStored({
+      id: 'ep_cool',
+      protocol: 'anthropic',
+      api_key_entries: [
+        {
+          id: 'ek_cooling',
+          key_suffix: 'a1b2',
+          disabled: false,
+          cooldown_until: '2026-12-01T04:00:45.000Z',
+        },
+        {
+          id: 'ek_expired',
+          key_suffix: 'c3d4',
+          disabled: false,
+          cooldown_until: '2026-12-01T03:59:59.000Z',
+        },
+        {
+          id: 'ek_disabled',
+          key_suffix: 'e5f6',
+          disabled: true,
+          cooldown_until: now + 60_000,
+        },
+      ],
+    })
+    expect(activeKeyCooldowns(draft.keyEntries, now)).toEqual([
+      {
+        keyId: 'ek_cooling',
+        keySuffix: 'a1b2',
+        untilMs: now + 45_000,
+        label: '…a1b2 冷却中 · 45 秒后恢复',
+      },
+    ])
   })
 })

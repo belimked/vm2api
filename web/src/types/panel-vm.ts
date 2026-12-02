@@ -1,4 +1,6 @@
+import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import type { PoolBriefRef } from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
 /**
@@ -140,7 +142,10 @@ export type CragTelemetryState = {
   state: 'launch_policy'
   enabled: boolean | null
   error: string | null
-  upload_confirmed: false
+  upload_confirmed: boolean
+  upload_supported?: boolean
+  last_upload_at?: string | null
+  last_error?: string | null
 }
 
 export type VmKernelHealth = {
@@ -168,13 +173,10 @@ export type VmKernelSnapshot = {
   telemetry?: VmTelemetryState | CragTelemetryState | null
   process_topology?: {
     rust_pid1?: boolean
-    go_worker_pid1?: boolean
-    go_telemetry?: boolean
   } | null
   configured_engine?: 'go' | 'rust' | null
   resolved_engine?: 'go' | 'rust' | null
   active_engine?: 'go' | 'rust' | null
-  go_health?: VmKernelHealth | null
   rust_health?: VmKernelHealth | null
   codex_health?: VmKernelHealth | null
 }
@@ -275,11 +277,66 @@ export type SeatOccupant = {
 
 export type ScheduleState = 'on' | 'off' | 'unschedulable' | 'restricted'
 
+export type QuotaObservation = {
+  utilization: number | null
+  status: string | null
+  reset: string | null
+  sampled_at: string | null
+  stale: boolean
+}
+
+export type ActiveUsageRetentionReason =
+  | 'settle_window'
+  | 'inflight'
+  | 'newer_headers'
+  | 'reset_boundary'
+  | 'official_leftover_limit'
+
+export type ActiveUsageRetainedWindow = {
+  window: '5h' | '7d' | '7d_oi'
+  reason: ActiveUsageRetentionReason
+  official_utilization: number | null
+  retained_utilization: number | null
+  official_updated_at: string | null
+  header_sampled_at: string | null
+  settle_remaining_ms: number
+}
+
+export type ActiveUsageQueryResult = {
+  vm_id: string
+  source: string
+  probed_at?: string | null
+  five_hour?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  seven_day?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  seven_day_oi?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  reconciled?: boolean
+  force_reconcile?: boolean
+  reconciled_windows?: Array<'5h' | '7d' | '7d_oi'>
+  retained_windows?: ActiveUsageRetainedWindow[]
+  can_force_reconcile?: boolean
+  settle_remaining_ms?: number
+}
+
 export type Vm = {
   id: string
   gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
+  supplier?: SupplierTag | null
+  supplier_id?: string | null
+  supplier_name?: string | null
   /** 所在集群节点；null / 缺省 = 本机。 */
   node_id?: string | null
   /** linux Docker 节点可切 CRAG；darwin 是 macOS 原生槽，不能切。 */
@@ -344,10 +401,20 @@ export type Vm = {
     reason: string
     detail?: Record<string, unknown> | null
   } | null
-  /** Claude 单元熔断（Codex 为 null）。连续 5xx 达阈值后打开，到期只放 1 个探测。 */
+  /** Claude 单元熔断（Codex 为 null）。连续 400/403/5xx 达阈值后打开，到期只放 1 个探测。 */
   circuit?: VmCircuit | null
   cooldown_until?: number
   cooldown_reason?: string
+  /** Mutable stored quota state: official windows may be reconciled from headers. */
+  quota_observations?: {
+    official:
+      | ({ updated_at: string | null } & Record<
+          '5h' | '7d',
+          QuotaObservation | null
+        >)
+      | null
+    passive: Record<'5h' | '7d', QuotaObservation | null>
+  } | null
   utilization_5h?: number | null
   utilization_7d?: number | null
   utilization_7d_oi?: number
@@ -361,8 +428,11 @@ export type Vm = {
   codex_usage?: {
     windows?: Array<{
       id?: string
+      label?: string
       used_percent?: number | null
       reset_at?: string | null
+      reset_after_seconds?: number | null
+      window_minutes?: number | null
     }>
     quota?: {
       utilization_5h?: number | null
@@ -431,8 +501,6 @@ export type Vm = {
   resolved_inference_engine?: 'go' | 'rust' | null
   persona_preset?: string | null
   resolved_persona_preset?: string | null
-  /** CRAG v2 print only: official_full appends the caller tail; zero replaces. */
-  resolved_crag_print_persona?: 'official_full' | 'zero' | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
   crag_kernel_version?: 'legacy' | 'v2' | null
@@ -478,6 +546,8 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
+  /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
+  daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
   openai_quota_policy?:
     | (OpenAIQuotaPolicy & {
@@ -492,6 +562,8 @@ export type Vm = {
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
   schedule_level_mode?: 'auto' | 'manual'
+  /** 所属统一分组池列表（前端聚合或后端附带）。 */
+  pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
   active_hours?: VmActiveHours | null
   /** 工作时段实际使用的时区（自身钉住 → 槽位时区 → UTC）。 */
@@ -567,18 +639,26 @@ export type Vm = {
   sessions?: { active?: number; max?: number }
   session_active?: number
   session_max?: number
+  /** Warm-up ramp segment summary; null when the slot is not warming (codex rows are null). */
+  warmup?: {
+    phase: 'warming' | 'paused' | 'abnormal'
+    started_at: string
+    accumulated_minutes: number
+    target_rpm: number
+    last_fatal_at: string | null
+  } | null
   /** 预调度席位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   seats_used?: number | null
   /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
-  /** 重启交接短窗口里、请求已结束但槽位尚未交还的数量。正常结束后为 0。 */
-  seats_grace?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
   /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
-  /** `queue_depth` 中已有席位、只在等并发的请求数。 */
-  conc_waiting?: number | null
+  /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
+  schedule_rank?: number | null
+  /** Rust 调度器给出的实时排序/排除原因。 */
+  schedule_rank_reason?: string | null
   status_7d_oi?: string
   window_5h_cost?: number
   window_5h_requests?: number
@@ -616,9 +696,9 @@ export type VmsListResponse = {
 export type PoolSeatLive = {
   seats_used: number
   seats_max: number
-  seats_grace: number
   queue_depth: number
-  conc_waiting: number
+  schedule_rank?: number | null
+  schedule_rank_reason?: string | null
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
@@ -838,15 +918,48 @@ export type OfficialCcStatus = {
   [key: string]: unknown
 }
 
+export type DailySessionTierKey =
+  'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
+
+export type DailySessionGateConfig = {
+  enabled: boolean
+  reset_timezone: string
+  tier_limits: Record<DailySessionTierKey, number>
+}
+
+export type VmDailySessionsView = {
+  enabled: boolean
+  active: boolean
+  used: number
+  pending: number
+  limit: number
+  remaining: number | null
+  blocked: boolean
+  day_key: string
+  timezone: string
+  reset_at: string
+  reset_at_ms: number
+  tier_key: DailySessionTierKey
+  source: 'override' | 'tier' | 'disabled' | 'unsupported'
+}
+
 export type VmQuotaView = {
   limit_5h: number
   limit_7d: number
   block_on_5h: boolean
   block_on_7d: boolean
   weekly_split: boolean
+  /** 每日新建主会话上限；0 = 不限。 */
+  daily_session_limit?: number
 }
 
-export type VmQuotaOverride = Partial<VmQuotaView>
+export type VmQuotaOverride = Omit<
+  Partial<VmQuotaView>,
+  'daily_session_limit'
+> & {
+  /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
+  daily_session_limit?: number | null
+}
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
 export type VmActiveHours = {

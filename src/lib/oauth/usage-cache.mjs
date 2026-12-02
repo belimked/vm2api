@@ -11,6 +11,24 @@ import { isOfficialUsageRateLimited } from './crs-usage-probe.mjs'
 export const API_CACHE_TTL_MS = 3 * 60_000
 export const API_ERROR_CACHE_TTL_MS = 60_000
 export const API_QUERY_MAX_JITTER_MS = 800
+const MAX_USAGE_CACHE_ENTRIES = 4096
+
+const USAGE_FETCH_META = Symbol('usage_fetch_meta')
+
+export function attachUsageFetchMeta(result, meta) {
+  if (!result || typeof result !== 'object' || !meta) return result
+  const target = Object.isFrozen(result) ? { ...result } : result
+  Object.defineProperty(target, USAGE_FETCH_META, {
+    value: meta,
+    enumerable: false,
+    configurable: true,
+  })
+  return target
+}
+
+export function getUsageFetchMeta(result) {
+  return result && typeof result === 'object' ? result[USAGE_FETCH_META] || null : null
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -32,9 +50,18 @@ function isFailureResult(result) {
   return true
 }
 
-export function createUsageCache({ now = () => Date.now(), random = Math.random, jitter = true } = {}) {
+export function createUsageCache({
+  now = () => Date.now(),
+  random = Math.random,
+  jitter = true,
+  maxEntries = MAX_USAGE_CACHE_ENTRIES,
+} = {}) {
+  const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : MAX_USAGE_CACHE_ENTRIES
   const store = new Map()
   const flights = new Map()
+  const accountEpochs = new Map()
+  let globalEpoch = 0
+  const epochOf = (id) => globalEpoch + (accountEpochs.get(id) || 0)
   const startedAt = new Date(now()).toISOString()
   const metrics = {
     requests: 0,
@@ -44,6 +71,19 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
     singleflight_joins: 0,
     upstream_fetches: 0,
     upstream_failures: 0,
+  }
+
+  const pruneStore = (observedAt) => {
+    if (store.size < cap) return
+    for (const [k, entry] of store) {
+      const ttl = entry.kind === 'ok' ? API_CACHE_TTL_MS : API_ERROR_CACHE_TTL_MS
+      if (observedAt - entry.at >= ttl) store.delete(k)
+    }
+    while (store.size >= cap) {
+      const oldest = store.keys().next().value
+      if (oldest === undefined) break
+      store.delete(oldest)
+    }
   }
 
   const peek = (accountId) => {
@@ -62,11 +102,17 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
   }
 
   const rememberOk = (id, result) => {
-    store.set(id, { kind: 'ok', result, error: null, at: now() })
+    const observedAt = now()
+    if (!store.has(id)) pruneStore(observedAt)
+    else store.delete(id)
+    store.set(id, { kind: 'ok', result, error: null, at: observedAt })
   }
 
   const rememberError = (id, error, result = null) => {
-    store.set(id, { kind: 'error', result, error, at: now() })
+    const observedAt = now()
+    if (!store.has(id)) pruneStore(observedAt)
+    else store.delete(id)
+    store.set(id, { kind: 'error', result, error, at: observedAt })
   }
 
   const load = async (accountId, fetcher, { force = false, skipJitter = false } = {}) => {
@@ -91,6 +137,7 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
     }
 
     metrics.misses += 1
+    const flightEpoch = epochOf(id)
     const pending = (async () => {
       const again = peek(id)
       if (again?.hit === 'ok') return again.result
@@ -103,22 +150,24 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
         if (delay > 0) await sleep(delay)
       }
       metrics.upstream_fetches += 1
+      const fetchStartedAt = now()
       try {
-        const result = await fetcher()
+        const raw = await fetcher()
+        const result = getUsageFetchMeta(raw) ? raw : attachUsageFetchMeta(raw, { startedAt: fetchStartedAt })
         if (isFailureResult(result)) {
           metrics.upstream_failures += 1
-          rememberError(id, asError(result), result)
+          if (epochOf(id) === flightEpoch) rememberError(id, asError(result), result)
           return result
         }
-        rememberOk(id, result)
+        if (epochOf(id) === flightEpoch) rememberOk(id, result)
         return result
       } catch (error) {
         metrics.upstream_failures += 1
-        rememberError(id, error, error?.result || null)
+        if (epochOf(id) === flightEpoch) rememberError(id, error, error?.result || null)
         throw error
       }
     })().finally(() => {
-      flights.delete(id)
+      if (flights.get(id) === pending) flights.delete(id)
     })
 
     flights.set(id, pending)
@@ -129,8 +178,25 @@ export function createUsageCache({ now = () => Date.now(), random = Math.random,
     peek,
     load,
     clear(accountId) {
-      if (accountId == null) store.clear()
-      else store.delete(String(accountId))
+      if (accountId == null) {
+        globalEpoch += 1
+        store.clear()
+        flights.clear()
+        accountEpochs.clear()
+      } else {
+        const id = String(accountId)
+        if (flights.has(id)) {
+          accountEpochs.set(id, (accountEpochs.get(id) || 0) + 1)
+          if (accountEpochs.size > cap) {
+            for (const key of accountEpochs.keys()) {
+              if (!flights.has(key)) accountEpochs.delete(key)
+              if (accountEpochs.size <= cap) break
+            }
+          }
+        }
+        store.delete(id)
+        flights.delete(id)
+      }
     },
     size() {
       return store.size

@@ -13,6 +13,7 @@ const EP_COLS = [
   'protocol',
   'risk_review_enabled',
   'body_policy',
+  'owner_user_id',
   'created_at',
   'updated_at',
 ]
@@ -43,7 +44,8 @@ function rowEp(row) {
     kind: row.kind || 'custom',
     protocol: row.protocol || 'anthropic',
     risk_review_enabled: !!row.risk_review_enabled,
-    body_policy: row.body_policy === 'caller' ? 'caller' : 'persona',
+    body_policy: row.body_policy === 'persona' ? 'persona' : 'caller',
+    owner_user_id: row.owner_user_id ? String(row.owner_user_id).trim() || null : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   }
@@ -92,6 +94,7 @@ export class ApiEndpointsRepo {
     )
     this._delEp = db.prepare('DELETE FROM api_endpoints WHERE id = ?')
     this._listKeys = db.prepare('SELECT * FROM api_endpoint_keys WHERE endpoint_id = ? ORDER BY created_at, id')
+    this._listAllKeys = db.prepare('SELECT * FROM api_endpoint_keys ORDER BY created_at, id')
     this._getKey = db.prepare('SELECT * FROM api_endpoint_keys WHERE id = ?')
     this._insKey = db.prepare(
       `INSERT INTO api_endpoint_keys (${KEY_COLS.join(',')}) VALUES (${KEY_COLS.map(() => '?').join(',')})`,
@@ -99,6 +102,7 @@ export class ApiEndpointsRepo {
     this._delKey = db.prepare('DELETE FROM api_endpoint_keys WHERE id = ?')
     this._delKeysEp = db.prepare('DELETE FROM api_endpoint_keys WHERE endpoint_id = ?')
     this._listModels = db.prepare('SELECT * FROM api_endpoint_models WHERE endpoint_id = ? ORDER BY sort, id')
+    this._listAllModels = db.prepare('SELECT * FROM api_endpoint_models ORDER BY sort, id')
     this._insModel = db.prepare(
       `INSERT INTO api_endpoint_models (${MODEL_COLS.join(',')}) VALUES (${MODEL_COLS.map(() => '?').join(',')})`,
     )
@@ -110,7 +114,36 @@ export class ApiEndpointsRepo {
   }
 
   listHydrated() {
-    return this._listEp.all().map((row) => this.hydrate(rowEp(row)))
+    const endpoints = this._listEp.all()
+    if (!endpoints.length) return []
+    const keysByEp = new Map()
+    for (const row of this._listAllKeys.all()) {
+      const key = rowKey(row)
+      let list = keysByEp.get(key.endpoint_id)
+      if (!list) {
+        list = []
+        keysByEp.set(key.endpoint_id, list)
+      }
+      list.push(key)
+    }
+    const modelsByEp = new Map()
+    for (const row of this._listAllModels.all()) {
+      const model = rowModel(row)
+      let list = modelsByEp.get(model.endpoint_id)
+      if (!list) {
+        list = []
+        modelsByEp.set(model.endpoint_id, list)
+      }
+      list.push(model)
+    }
+    return endpoints.map((row) => {
+      const ep = rowEp(row)
+      return {
+        ...ep,
+        api_key_entries: keysByEp.get(ep.id) || [],
+        models: modelsByEp.get(ep.id) || [],
+      }
+    })
   }
 
   getHydrated(id) {
@@ -139,7 +172,8 @@ export class ApiEndpointsRepo {
       kind: rec.kind || 'custom',
       protocol: rec.protocol || 'anthropic',
       risk_review_enabled: bool01(rec.risk_review_enabled),
-      body_policy: rec.body_policy === 'caller' ? 'caller' : 'persona',
+      body_policy: rec.body_policy === 'persona' ? 'persona' : 'caller',
+      owner_user_id: rec.owner_user_id ? String(rec.owner_user_id).trim() || null : null,
       created_at: rec.created_at,
       updated_at: rec.updated_at,
     }
@@ -205,6 +239,7 @@ export class ApiEndpointsRepo {
       rec.cooldown_until,
       rec.id,
     )
+    return rowKey(this._getKey.get(rec.id))
   }
 
   setKeyCooldown(id, untilIso) {

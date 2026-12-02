@@ -32,12 +32,18 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import {
   CragRuntimeCounts,
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
-import { cragHostStatusQueryOptions } from '@/features/vm/queries'
+import {
+  cragHostStatusQueryOptions,
+  vmsListQueryOptions,
+} from '@/features/vm/queries'
+import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
   installKernelTargets,
@@ -83,6 +89,23 @@ type InstallProgress = {
 type InstallMode = 'install' | 'crag-update'
 type ConfirmState = { targets: KernelTarget[]; mode: InstallMode }
 
+export function formatCragReleaseLabel(
+  tag?: string,
+  cragOptions?: { tag: string; label: string }[]
+) {
+  if (!tag) return tag
+  const named = cragOptions?.find((option) => option.tag === tag)?.label
+  // A payload tag carries a date before its version, so read the version out
+  // of the `-crag-` segment rather than letting unrelated tags (e.g. codex-kernel-0.4.10) match.
+  const pinned = /-crag-(\d+\.\d+\.\d+(?:-legacy)?)(?:-|$)/.exec(tag)?.[1]
+  if (pinned) return pinned
+  const fromOption = named
+    ? /^(\d+\.\d+\.\d+)/.exec(named)?.[1] ||
+      /(?:^|-)(\d+\.\d+\.\d+)(?:-|$)/.exec(named)?.[1]
+    : undefined
+  return fromOption || named || tag
+}
+
 export function WrapSamplePage() {
   const qc = useQueryClient()
   const catalog = useQuery(kernelCatalogQueryOptions())
@@ -93,6 +116,7 @@ export function WrapSamplePage() {
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
     refetchInterval: canEdit ? 10_000 : false,
+    refetchIntervalInBackground: false,
   })
   const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
   const [versionMenuOpened, setVersionMenuOpened] = useState(false)
@@ -135,13 +159,7 @@ export function WrapSamplePage() {
   const cragOptions = cragProduct?.release_options
 
   function cragReleaseLabel(tag?: string) {
-    if (!tag) return tag
-    const named = cragOptions?.find((option) => option.tag === tag)?.label
-    // A payload tag carries a date before its version, so read the version out
-    // of the `-crag-` segment rather than letting the date match first.
-    const pinned = /-crag-(\d+\.\d+\.\d+)(?:-|$)/.exec(tag)?.[1]
-    const version = /(?:^|-)(\d+\.\d+\.\d+)(?:-|$)/.exec(named || tag)?.[1]
-    return pinned || version || named || tag
+    return formatCragReleaseLabel(tag, cragOptions)
   }
 
   const pull = useMutation({
@@ -410,7 +428,7 @@ export function WrapSamplePage() {
           queryKey: kernelCatalogQueryOptions().queryKey,
         }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
           queryKey: cragHostStatusQueryOptions().queryKey,
         }),
@@ -422,7 +440,7 @@ export function WrapSamplePage() {
   return (
     <PageHeader
       title='内核'
-      description='可拉取最新或指定版本。拉取只更新缓存；确认重装后才应用到 VM。'
+      description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
       extra={
         <Button
           variant='ghost'
@@ -431,7 +449,15 @@ export function WrapSamplePage() {
           onClick={() => {
             void catalog.refetch()
             void dashboard.refetch()
-            if (canEdit) void cragHost.refetch()
+            if (canEdit) {
+              void cragHost.refetch()
+              void qc.refetchQueries?.({
+                queryKey: maintenanceQueryOptions.queryKey,
+              })
+              void qc.refetchQueries?.({
+                queryKey: geminiInventoryOptions().queryKey,
+              })
+            }
           }}
         >
           <RefreshCw aria-hidden='true' />
@@ -573,7 +599,7 @@ export function WrapSamplePage() {
                         ])
                       ).map((tag) => (
                         <SelectItem key={tag} value={tag}>
-                          {cragReleaseLabel(tag)}
+                          {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
                         </SelectItem>
                       ))}
                       {versions.isFetching ? (
@@ -652,6 +678,18 @@ export function WrapSamplePage() {
                 </div>
               </div>
             ))}
+            <CragGeminiKernelRow
+              canEdit={canEdit}
+              parentBusy={busy}
+              geminiPin={catalog.data?.gemini_pin}
+              remoteVersions={versions.data?.craggemini}
+              versionsFetching={versions.isFetching}
+              versionsError={versions.isError}
+              onOpenVersionMenu={() => {
+                if (versions.isError) void versions.refetch()
+                setVersionMenuOpened(true)
+              }}
+            />
           </section>
 
           <section aria-labelledby='kernel-vms-heading' className='space-y-3'>
@@ -667,12 +705,13 @@ export function WrapSamplePage() {
               <Button
                 variant='destructive'
                 className='h-11'
-                disabled={!canEdit || busy || !rows.length}
+                disabled={!canEdit || busy || !eligible.length}
                 loading={installing && (job?.total || 0) > 1}
                 onClick={() => requestInstall(allTargets)}
               >
                 <Power aria-hidden='true' />
-                全部重装并重启{rows.length ? ` · ${rows.length} 台` : ''}
+                全部重装并重启
+                {eligible.length ? ` · ${eligible.length} 台` : ''}
               </Button>
             </div>
 

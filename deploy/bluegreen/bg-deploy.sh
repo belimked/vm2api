@@ -5,7 +5,7 @@
 #   bg-deploy.sh               把 compose/.env 当前描述的版本部署到空闲颜色并切流量
 #   bg-deploy.sh --wait        同上，但前台等旧实例排空结束
 #   bg-deploy.sh --status      看颜色、角色、haproxy 状态
-#   bg-deploy.sh --restart     普通重启当前颜色（带新迁移的版本用；haproxy 挂住请求，会中断一次）
+#   bg-deploy.sh --restart     普通重启当前颜色（带非只加型新迁移的版本用；haproxy 挂住请求，会中断一次）
 #   bg-deploy.sh --cutover <old> <new>   新实例已激活但切 haproxy 失败时，修好 haproxy 后从第 4 步续做
 #
 # 顺序（见 src/lib/core/handover.mjs）：
@@ -32,6 +32,8 @@
 #   BG_NAME             容器/项目名前缀（默认 vm2api → vm2api-blue / vm2api-green）
 #   BG_DRAIN_MS         旧实例最长排空毫秒（默认 3600000）
 #   BG_RESTART_GRACE    --restart 时等旧容器退出的秒数，超时强杀（默认 100）
+#   BG_ADDITIVE_MIGRATIONS   1（默认）= SQLite 上只加不改的新迁移照常蓝绿；0 = 有新迁移就要求 --restart
+#   BG_MIGRATION_INDEX_MAX_ROWS   新迁移给已有表建索引时允许的最大行数（默认 100000）
 # 站点自己的额外挂载/环境（补丁、调试开关）放 <状态目录>/override.yml，存在就叠在最后。
 set -euo pipefail
 
@@ -56,6 +58,8 @@ BG_SERVICE=${BG_SERVICE:-vm2api}
 BG_NAME=${BG_NAME:-vm2api}
 BG_DRAIN_MS=${BG_DRAIN_MS:-3600000}
 BG_RESTART_GRACE=${BG_RESTART_GRACE:-100}
+BG_ADDITIVE_MIGRATIONS=${BG_ADDITIVE_MIGRATIONS:-1}
+BG_MIGRATION_INDEX_MAX_ROWS=${BG_MIGRATION_INDEX_MAX_ROWS:-100000}
 KIT_DIR=$BG_PROJECT_DIR/deploy/bluegreen
 
 cd "$BG_PROJECT_DIR"
@@ -163,7 +167,7 @@ case "$mode" in
   dc "$active" pull -q "$BG_SERVICE" || true
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
   docker stop -t "$BG_RESTART_GRACE" "$(cname "$active")" >/dev/null 2>&1 || true
-  dc "$active" up -d --force-recreate
+  dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE"
   for _ in $(seq 1 180); do healthz "$active" >/dev/null && break; sleep 1; done
   healthz "$active" >/dev/null || { log "FAILED: $active did not come back; see docker logs $(cname "$active")"; exit 1; }
   log "restart done: $active on :$(port "$active")"
@@ -191,8 +195,13 @@ case "$mode" in
   mkdir -p "$(dirname "$BG_HAPROXY_STATE")" data/run
   touch data/run/bg-active-blue
   point_container blue
-  if docker inspect "$BG_NAME" >/dev/null 2>&1; then docker compose down --timeout 100; fi
-  dc blue up -d
+  # Only stop/remove the single control-plane container; never run `docker compose down`,
+  # which would also stop local postgres/redis containers required by blue/green colors.
+  if docker inspect "$BG_NAME" >/dev/null 2>&1; then
+    docker stop -t 100 "$BG_NAME" >/dev/null 2>&1 || true
+    docker rm -f "$BG_NAME" >/dev/null 2>&1 || true
+  fi
+  dc blue up -d --no-deps "$BG_SERVICE"
   for _ in $(seq 1 180); do healthz blue >/dev/null && break; sleep 1; done
   healthz blue >/dev/null || { log "FAILED: blue did not come up"; exit 1; }
   echo blue >"$BG_STATE_DIR/active"
@@ -233,22 +242,48 @@ done < <(awk -v root="$BG_PROJECT_DIR/" '$1 == "source:" && index($2, root) == 1
 entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin/vm2api-entrypoint" {print src; exit}' <<<"$rendered")
 [[ -z $entry || -x $entry ]] || { echo "entrypoint $entry is not executable (chmod +x)" >&2; exit 1; }
 
-# 迁移护栏：新镜像带新迁移时两个控制面不能共用库，退回停机重启
+# 迁移护栏：新镜像带新迁移（SQLite 或 PostgreSQL）时，旧颜色在重叠期间要和已迁移的库共处。
+# SQLite 部署上只加不改的迁移（建表、常量默认值加列、新表/小表建索引，见 migration-guard.mjs）照常蓝绿；
+# 其余情况、PostgreSQL 部署、或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
-mig_old=$(docker exec "$(cname "$old")" ls /opt/vm2api/src/lib/db/migrations | sort)
-mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint ls "$BG_SERVICE" /opt/vm2api/src/lib/db/migrations | sort)
+mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/migrations /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))
 if [[ -n $added ]]; then
   log "new image adds migrations: $(echo "$added" | tr '\n' ' ')"
-  log "refusing blue/green; deploy this release with: $0 --restart"
-  exit 2
+  verdict=
+  guard_err=
+  guard_rc=0
+  if [[ $BG_ADDITIVE_MIGRATIONS == 1 ]]; then
+    mapfile -t added_args <<<"$added"
+    guard_err_file=$(mktemp)
+    verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
+      -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+      --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
+      <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    guard_err=$(cat "$guard_err_file" 2>/dev/null || true)
+    rm -f "$guard_err_file"
+  else
+    guard_rc=3
+    verdict='BG_ADDITIVE_MIGRATIONS=0'
+  fi
+  if [[ $guard_rc == 0 ]]; then
+    log "migrations are additive-only, continuing blue/green: $verdict"
+  else
+    log "migrations need a restart (guard exit $guard_rc): ${verdict:-no verdict}"
+    if [[ -n $guard_err ]]; then
+      log "migration guard stderr: $guard_err"
+    fi
+    log "refusing blue/green; deploy this release with: $0 --restart"
+    exit 2
+  fi
 fi
 
 # 1 standby
 rm -f "data/run/bg-active-$new"
 dc "$new" down --timeout 5 >/dev/null 2>&1 || true
 since=$(date -u +%Y-%m-%dT%H:%M:%S)
-dc "$new" up -d
+dc "$new" up -d --no-deps "$BG_SERVICE"
 abort() { log "FAILED: $*; removing $new, $old keeps serving"; dc "$new" down --timeout 5 || true; exit 1; }
 wait_log "$(cname "$new")" "$since" '"event":"vm2api-started"' 180 || abort "standby did not start"
 [[ $(role "$new") == standby ]] || abort "$new did not boot as standby"

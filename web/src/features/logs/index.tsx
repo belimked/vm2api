@@ -43,8 +43,8 @@ import {
 import { LogsFullscreen } from './logs-fullscreen'
 import {
   LOGS_QUERY_KEY,
-  USAGE_LOGS_QUERY_KEY,
   logStatsQueryOptions,
+  refreshUsageLogsQueries,
 } from './queries'
 import {
   activeFilterCount,
@@ -131,14 +131,14 @@ export function LogsPage() {
       applyFilters({ ...filters, errorClass: undefined })
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
-    void qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY })
+    void refreshUsageLogsQueries(qc)
     void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {
     setIsRefreshing(true)
     await Promise.all([
-      qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY }),
+      refreshUsageLogsQueries(qc),
       qc.invalidateQueries({ queryKey: logStatsQueryOptions(since).queryKey }),
     ])
     setTimeout(() => setIsRefreshing(false), 500)
@@ -217,6 +217,7 @@ export function LogsPage() {
       : filters.excludeStatus200
         ? '仅非 2xx'
         : '全部状态',
+    filters.failedOnly ? '所有失败（含流式 200）' : null,
     errorClass
       ? `错误类 ${ERROR_CLASS_META[errorClass]?.label || errorClass}`
       : null,
@@ -238,6 +239,7 @@ export function LogsPage() {
       <div className='space-y-3'>
         <ActiveSessionsList
           maxHeight='200px'
+          autoRefreshEnabled={!isFullscreen && isAutoRefresh}
           onSelectSession={(sessionId) => {
             applyFilters({ ...filters, sessionId })
             setIsFilterOpen(true)

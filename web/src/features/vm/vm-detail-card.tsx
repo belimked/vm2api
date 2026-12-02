@@ -20,7 +20,7 @@ import {
 } from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { compactEmail, isCodexVm, slotNameLabel } from '@/lib/vm-kind'
+import { isCodexVm, slotNameLabel, slotRawEmail } from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -129,7 +129,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             )}
             title={seatTitle(vm)}
           >
-            席位 {Number(vm.seats_used) || 0}/{vm.seats_max}
+            {vm.gemini ? '在途' : '执行位'}{' '}
+            {vm.gemini ? (vm.seats_used ?? '—') : Number(vm.seats_used) || 0}/
+            {vm.seats_max}
             {queued > 0 ? ` · 排队 ${queued}` : ''}
           </span>
         ) : null}
@@ -204,8 +206,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               )}
             </Field>
             <Field label='邮箱' compact>
-              <span className='text-xs' title={String(vm.email || '')}>
-                {vm.email ? compactEmail(String(vm.email), 30) : '-'}
+              {/* 详情面管理员审阅用：完整展示，不做脱敏 */}
+              <span className='text-xs break-all'>
+                {slotRawEmail(vm) || '-'}
               </span>
             </Field>
             <Field label='过期' compact>

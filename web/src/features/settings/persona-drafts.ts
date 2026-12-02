@@ -1,21 +1,18 @@
 import type { PersonaBlock, PersonaPreset } from '@/types/panel-routing'
 import {
-  DEFAULT_OVERLAY_TEMPLATES,
   DEFAULT_PERSONA_TEMPLATES,
-  OVERLAY_TEMPLATE_KEYS,
   PERSONA_PRESETS,
+  canonicalPersonaCompat,
   parsePersonaTemplateLines,
   migrateLegacyOfficialTemplate,
   presetSeed,
   stringifyPersonaTemplate,
   templateOrFollowPreset,
-  type OverlayTemplateKey,
   type RawBlock,
 } from '@/lib/persona-template'
 
 export type Compat = Record<string, unknown>
 export type PersonaDrafts = Record<PersonaPreset, string>
-export type OverlayDrafts = Record<OverlayTemplateKey, string>
 
 /**
  * 内置为空的档（custom）用 official 打底，这样编辑器不会一片空白，
@@ -35,13 +32,12 @@ export function seedText<K extends string>(
 }
 
 export function seedPersonaDrafts(compat: Compat): PersonaDrafts {
-  const stored = compat.persona_templates
-  const drafts = {
+  const stored = canonicalPersonaCompat(compat).persona_templates
+  const drafts: PersonaDrafts = {
     official: seedText(stored, DEFAULT_PERSONA_TEMPLATES, 'official'),
     official_full: seedText(stored, DEFAULT_PERSONA_TEMPLATES, 'official_full'),
     zero: seedText(stored, DEFAULT_PERSONA_TEMPLATES, 'zero'),
     custom: seedText(stored, DEFAULT_PERSONA_TEMPLATES, 'custom'),
-    official_303: seedText(stored, DEFAULT_PERSONA_TEMPLATES, 'official_303'),
   }
   const { blocks } = parsePersonaTemplateLines(drafts.official)
   drafts.official = stringifyPersonaTemplate(
@@ -50,29 +46,11 @@ export function seedPersonaDrafts(compat: Compat): PersonaDrafts {
   return drafts
 }
 
-export function seedOverlayDrafts(compat: Compat): OverlayDrafts {
-  const stored = compat.overlay_templates
-  return {
-    official: seedText(stored, DEFAULT_OVERLAY_TEMPLATES, 'official'),
-    minimal: seedText(stored, DEFAULT_OVERLAY_TEMPLATES, 'minimal'),
-    custom: seedText(stored, DEFAULT_OVERLAY_TEMPLATES, 'custom'),
-  }
-}
-
 export function personaTemplatesPayload(drafts: PersonaDrafts) {
   const out: Record<string, RawBlock[]> = {}
   for (const key of PERSONA_PRESETS) {
     const { blocks } = parsePersonaTemplateLines(drafts[key])
     out[key] = templateOrFollowPreset(blocks, DEFAULT_PERSONA_TEMPLATES, key)
-  }
-  return out
-}
-
-export function overlayTemplatesPayload(drafts: OverlayDrafts) {
-  const out: Record<string, RawBlock[]> = {}
-  for (const key of OVERLAY_TEMPLATE_KEYS) {
-    const { blocks } = parsePersonaTemplateLines(drafts[key])
-    out[key] = templateOrFollowPreset(blocks, DEFAULT_OVERLAY_TEMPLATES, key)
   }
   return out
 }

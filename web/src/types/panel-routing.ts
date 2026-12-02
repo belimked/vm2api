@@ -1,8 +1,7 @@
 import type { RuntimeType } from '@/types/panel-vm'
 
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
-export type PersonaPreset =
-  'official' | 'official_full' | 'zero' | 'custom' | 'official_303'
+export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
 
 /** `routing.compatibility.overlay_preset`。`off` 没有模板体。 */
 export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
@@ -14,6 +13,15 @@ export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 export const SESSION_IDLE_TTL_SECONDS_MIN = 1
 export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
+
+/**
+ * `routing.compatibility.tool_result_prune_cache_mib`。
+ * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
+ */
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = [16, 32, 64, 128] as const
+export type ToolResultPruneCacheMib =
+  (typeof TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS)[number]
+export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
  * persona / overlay 模板的一个 system 块。
@@ -33,12 +41,40 @@ export type PersonaBlock = {
   cache_control?: { type?: string; ttl?: string; [key: string]: unknown }
   [key: string]: unknown
 }
+export type BackupDbEngine = 'postgres' | 'sqlite'
+
+export type BackupIncludes = {
+  db?: boolean
+  engine?: BackupDbEngine
+  format?: string
+  vms?: number
+  config?: number
+}
+
 export type BackupItem = {
   id: string
   created_at?: string
-  size?: number
-  note?: string
   kind?: string
+  status?: string
+  file_name?: string | null
+  size?: number
+  size_bytes?: number | null
+  file_exists?: boolean
+  includes?: BackupIncludes | null
+  error?: string | null
+  note?: string | null
+}
+
+export type BackupScheduleConfig = {
+  enabled: boolean
+  interval_hours: number
+  retention: number
+}
+
+export type BackupConfigPayload = {
+  ok?: boolean
+  config?: BackupScheduleConfig
+  next_auto_at?: string | null
 }
 /** `GET/PUT /api/panel/distill`。协议入口蒸馏拦截规则。 */
 export type DistillRules = {
@@ -58,7 +94,7 @@ export type DistillRules = {
     /** 结构收割用的赛题正则。空字符串表示不做这项。 */
     contest_pattern: string
   }
-  /** 官方客户端和 0 注入也拦。面板删掉即停，不会被代码补回。 */
+  /** 官方客户端和 0注入也拦。面板删掉即停，不会被代码补回。 */
   hard_needles: string[]
   needles: string[]
   /** Extra regexes. Built-in distillation / CoT patterns live on the hard rules. */
@@ -93,6 +129,29 @@ export type RefusalDeviceBlock = {
   expires_at: string | null
 }
 
+export type SessionBlockCopyScenarioId =
+  | 'third_party_client'
+  | 'flagged_session'
+  | 'api_error_refusal'
+  | 'unable_to_respond'
+  | 'upstream_400'
+  | 'jev_session'
+
+export type SessionBlockCopyPresetId =
+  'commercial_warn' | 'gentle' | 'concise' | 'support' | 'bilingual'
+
+export type SessionBlockCopyPreset = {
+  id: SessionBlockCopyPresetId
+  label: string
+  description: string
+  messages: Record<SessionBlockCopyScenarioId, string>
+}
+
+export type SessionBlockCopyScenario = {
+  id: SessionBlockCopyScenarioId
+  label: string
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   blocked_tools: { name: string; message: string }[]
@@ -103,6 +162,8 @@ export type RiskAuditPolicy = {
   downgrade_model: string
   route_margin: number
   model_margin: number
+  commercial_400_notice_enabled?: boolean
+  commercial_400_preset?: SessionBlockCopyPresetId
 }
 
 export type RefusalSessionBlock = {
@@ -126,6 +187,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  session_block_copy_presets?: SessionBlockCopyPreset[]
+  session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
   items: RefusalGuardItem[]
   device_count: number
@@ -166,14 +229,11 @@ export type JevScopeAccount = {
   account_tier?: string | null
   /** `claude:max` / `gpt:plus`. The chip id. */
   scope_key?: string
-  type?: string
   schedulable: boolean
 }
 
 export type JevScopeInventory = {
   account_platform_plan_options?: JevScopeOption[]
-  account_type_options?: JevScopeOption[]
-  account_plan_type_options?: JevScopeOption[]
   accounts_total: number
   accounts: JevScopeAccount[]
 }
@@ -183,6 +243,8 @@ export type JevEndpointKey = {
   masked_key: string
   key_fingerprint: string
   retired: boolean
+  paused_reason?: 'auth' | 'rate_limited' | 'overloaded' | null
+  seconds_left?: number | null
   status?: string
   last_http_status?: number | null
 }
@@ -253,7 +315,6 @@ export type JevInterceptConfig = {
   expand_base64: boolean
   strip_reminders: boolean
   categories: string[]
-  builtin_patterns: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]
   rules_customized?: boolean
@@ -270,6 +331,9 @@ export type NotifyEvents = {
   account_down: boolean
   account_up: boolean
   vm_down: boolean
+  jev_paused: boolean
+  jev_resumed: boolean
+  jev_http_400_burst: boolean
 }
 
 export type NotifyTelegramConfig = {
@@ -297,6 +361,19 @@ export type NotifyFeishuConfig = {
   clear_secret?: boolean
 }
 
+export type NotifyEmailConfig = {
+  enabled: boolean
+  host: string
+  port: number
+  secure: boolean
+  user: string
+  /** GET 永远为空；保存后只通过 pass_set 表示已配置，禁止回显。 */
+  pass: string
+  pass_set?: boolean
+  from: string
+  to: string[]
+}
+
 /** `GET /routing -> notify` 与 `GET /notify -> config` 的脱敏通知配置。 */
 export type NotifyConfig = {
   enabled: boolean
@@ -310,7 +387,7 @@ export type NotifyConfig = {
   telegram: NotifyTelegramConfig
   wecom: NotifyWecomConfig
   feishu: NotifyFeishuConfig
-  email?: Record<string, unknown>
+  email?: NotifyEmailConfig
 }
 
 export type NotifyStatus = {
@@ -329,6 +406,7 @@ export type NotifyStatus = {
 }
 
 export type BackupsPayload = {
+  engine?: BackupDbEngine
   items?: BackupItem[]
 }
 
@@ -340,8 +418,16 @@ export type VmRoutingSmbios = {
   family: string
 }
 
+export type VmDefaultPlatform = 'anthropic' | 'openai'
+export type VmDefaultDataplane = 'wrap' | 'crag'
+
 export type VmRoutingConfig = {
+  default_platform: VmDefaultPlatform
+  default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_kernel: string
+  default_region: string
+  default_locale: string
   memory: string
   vcpus: number
   disk_gb: number

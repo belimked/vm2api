@@ -27,7 +27,7 @@ import {
   weeklySplitInfo,
 } from '@/lib/fable-status'
 import { usedPctOf } from '@/lib/format'
-import { compactEmail, isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -59,6 +59,11 @@ import { PlatformChip, SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import {
+  buildNodePoolsIndex,
+  NodePoolBadges,
+} from '@/features/pools/node-pool-badges'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesForVmBind } from '@/features/proxies/proxy-sort'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import {
@@ -111,6 +116,8 @@ import {
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
 
+const EMPTY_DASH = { data: undefined }
+
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
     method: 'POST',
@@ -144,16 +151,16 @@ function VmDetailBody({
   const [seedDebug, setSeedDebug] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
-  const dash = useQuery({
-    ...dashboardQueryOptions(5000),
-    enabled: perms.dashboard,
-  })
-  // 租户读不了 dashboard，槽位下拉改用自己能看到的列表。
   const slots = useQuery({
     ...vmsListQueryOptions(),
-    enabled: perms.known && !perms.dashboard,
+    enabled: perms.known,
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: perms.admin })
+  const schedulerPools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: perms.admin,
+    retry: false,
+  })
   const detail = useQuery({
     ...vmQueryOptions(id),
     refetchInterval: wantedTab === 'seed' ? 2000 : false,
@@ -168,7 +175,7 @@ function VmDetailBody({
     detail.data?.vm?.resolved_dataplane === 'crag'
   const seedUploadLog = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
-    enabled: perms.admin && wantedTab === 'seed' && seedDebug && !cragTelemetry,
+    enabled: perms.admin && wantedTab === 'seed' && seedDebug,
     refetchInterval: seedDebug && wantedTab === 'seed' ? 2000 : false,
   })
   usePoolSeatStream()
@@ -186,10 +193,24 @@ function VmDetailBody({
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const data = detail.data || {}
-  const slotList: Vm[] =
-    (perms.dashboard ? dash.data?.vms : slots.data?.items) || []
+  const slotList: Vm[] = slots.data?.items || []
   const listVm = slotList.find((v) => v.id === id)
-  const vm = ((data.vm as Vm | undefined) || listVm || { id }) as Vm
+  const detailVm = data.vm as Vm | undefined
+  const rawVm = useMemo(
+    () => (detailVm || listVm || { id }) as Vm,
+    [detailVm, listVm, id]
+  )
+  const nodePools = useMemo(
+    () =>
+      buildNodePoolsIndex(perms.admin ? schedulerPools.data : undefined).get(
+        id
+      ),
+    [perms.admin, schedulerPools.data, id]
+  )
+  const vm = useMemo(
+    () => (nodePools?.length ? { ...rawVm, pools: nodePools } : rawVm),
+    [rawVm, nodePools]
+  )
   const kernel = (data.kernel as VmKernelSnapshot | undefined) || null
   const acc = (data.account as Record<string, unknown> | undefined) || {}
   const proxy = ((data.proxy as VmProxySnap | undefined) ||
@@ -393,7 +414,7 @@ function VmDetailBody({
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
   )
-  const conc = concInfo(vm, dash.data?.routing?.tiers, fableCap(dash.data))
+  const conc = concInfo(vm, undefined, fableCap(undefined))
   const rpm = rpmInfo(vm, acc)
   const todayReadCache = Number(
     acc.today_cache_read_tokens ?? vm.today_cache_read_tokens ?? 0
@@ -423,10 +444,7 @@ function VmDetailBody({
         : ''
 
   return (
-    <PageHeader
-      title={vm.name || (vm.email ? compactEmail(vm.email, 28) : vm.id)}
-      fluid
-    >
+    <PageHeader title={slotDisplayTitle(vm)} fluid>
       <QueryGate
         loading={detail.isLoading && !listVm}
         error={detail.error}
@@ -459,6 +477,7 @@ function VmDetailBody({
           <ActiveVmBadge vm={vm} className='text-[11px]' />
           <RuntimeChip vm={vm} className='text-[11px]' />
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
+          <NodePoolBadges pools={vm.pools} maxVisible={4} />
           <StatusMark tone={accountStatus(vm)} variant='pill' />
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
@@ -556,7 +575,7 @@ function VmDetailBody({
             vm={vm}
             acc={acc}
             proxy={proxy}
-            dash={dash}
+            dash={EMPTY_DASH}
             u5={u5}
             u7={u7}
             now={now}
@@ -572,7 +591,7 @@ function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={dash}
+            dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
             u5={u5}

@@ -75,26 +75,26 @@ test('endpoint risk review defaults off and preserves explicit toggles across re
   }
 })
 
-test('endpoint body policy defaults to persona and survives reloads (#1321)', () => {
+test('endpoint body policy defaults to caller and survives reloads (#1321)', () => {
   const dataDir = tmpDir()
   let store = new ApiEndpointStore({ dataDir })
   try {
     const rec = store.create({ kind: 'claude' })
-    assert.equal(rec.body_policy, 'persona')
-    assert.equal(store.listRaw()[0].body_policy, 'persona')
-    assert.equal(store.update(rec.id, { body_policy: 'caller' }).body_policy, 'caller')
-    store.db.close()
-    store = new ApiEndpointStore({ dataDir })
-    assert.equal(store.list()[0].body_policy, 'caller')
-    // An unrelated patch must not reset the policy.
-    assert.equal(store.update(rec.id, { name: 'renamed' }).body_policy, 'caller')
+    assert.equal(rec.body_policy, 'caller')
+    assert.equal(store.listRaw()[0].body_policy, 'caller')
     assert.equal(store.update(rec.id, { body_policy: 'persona' }).body_policy, 'persona')
-    const opted = store.create({ kind: 'claude', body_policy: 'caller' })
-    assert.equal(opted.body_policy, 'caller')
     store.db.close()
     store = new ApiEndpointStore({ dataDir })
-    assert.equal(store.getRaw(rec.id).body_policy, 'persona')
-    assert.equal(store.getRaw(opted.id).body_policy, 'caller')
+    assert.equal(store.list()[0].body_policy, 'persona')
+    // An unrelated patch must not reset the policy.
+    assert.equal(store.update(rec.id, { name: 'renamed' }).body_policy, 'persona')
+    assert.equal(store.update(rec.id, { body_policy: 'caller' }).body_policy, 'caller')
+    const opted = store.create({ kind: 'claude', body_policy: 'persona' })
+    assert.equal(opted.body_policy, 'persona')
+    store.db.close()
+    store = new ApiEndpointStore({ dataDir })
+    assert.equal(store.getRaw(rec.id).body_policy, 'caller')
+    assert.equal(store.getRaw(opted.id).body_policy, 'persona')
   } finally {
     store.db.close()
     fs.rmSync(dataDir, { recursive: true, force: true })
@@ -141,4 +141,38 @@ test('sk-kin category defaults oauth and can switch to api', () => {
   const updated = keys.update(rec.id, { category: 'api' })
   assert.equal(updated.category, 'api')
   assert.equal(keys.list()[0].category, 'api')
+})
+
+test('ApiEndpointsRepo.listHydrated executes constant 3 flat queries instead of 1+2N', () => {
+  const dataDir = tmpDir()
+  const store = new ApiEndpointStore({ dataDir })
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      store.create({
+        name: `ep-${i}`,
+        base_url: `https://api-${i}.example.com`,
+        api_key_entries: [{ api_key: `sk-test-endpoint-${i}` }],
+        models: [{ name: `m-${i}-a` }, { name: `m-${i}-b` }],
+      })
+    }
+    const repo = store.repo
+    let calls = 0
+    for (const stmt of [repo._listEp, repo._listAllKeys, repo._listAllModels, repo._listKeys, repo._listModels]) {
+      const orig = stmt.all.bind(stmt)
+      stmt.all = (...args) => {
+        calls += 1
+        return orig(...args)
+      }
+    }
+    const items = repo.listHydrated()
+    assert.equal(items.length, 4)
+    assert.equal(calls, 3, 'listHydrated must run exactly 3 flat queries regardless of endpoint count')
+    for (const item of items) {
+      assert.equal(item.api_key_entries.length, 1)
+      assert.equal(item.models.length, 2)
+    }
+  } finally {
+    store.db.close()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
 })

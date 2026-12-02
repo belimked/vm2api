@@ -8,7 +8,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
 import { normalizeAuthScheme } from '../oauth/auth-scheme.mjs'
-import { persistOauthToVm, readWorkerCredentialFile, writeWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
+import {
+  persistOauthToVm,
+  readWorkerCredentialFile,
+  syncSlotClaudeProfileJson,
+  writeWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { slotHome } from './slot-identity.mjs'
 import { oauthToSub2apiExport, sub2apiAccountToOauth } from '../oauth/sub2api-account.mjs'
 import { parseScheduleLevelInput } from '../pool/credential-weight.mjs'
 import { applyScheduleOff, applyUnschedulable, migrateScheduleRecord } from '../pool/schedule-state.mjs'
@@ -25,7 +32,9 @@ import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
 import { VM_ORIGIN, canBindProxyToVm, normalizeOwnerId } from '../admin/resource-owner.mjs'
 import { readCodexAccounts, writeCodexAccounts } from './codex-slot.mjs'
 import { hasBoundExit, isLocalEgressProxy } from './egress.mjs'
-import { OS_CATALOG, STANDARD_LOCALE, nextNumericIndex, padVm, parseVmIndex } from './vm-runtime.mjs'
+import { isCragDebian13Kernel } from './custom-os-runtime.mjs'
+import { normalizeOsKernel } from './os-catalog.mjs'
+import { STANDARD_LOCALE, nextNumericIndex, padVm, parseVmIndex } from './vm-runtime.mjs'
 import { parseSocks5Fields } from './proxy-pool.mjs'
 import { seedFreshCliHome } from './vm-recreate.mjs'
 import { atomicWriteJson, isValidVmId } from './vm-file.mjs'
@@ -183,7 +192,7 @@ export function buildVmPackage({
       name: vm.name || vm.id,
       platform: kind.platform,
       family: kind.family,
-      kernel: OS_CATALOG[vm.kernel] ? vm.kernel : DEFAULT_KERNEL,
+      kernel: normalizeOsKernel(vm.kernel) || DEFAULT_KERNEL,
       timezone: vm.timezone || null,
       timezone_source: vm.timezone_source || 'auto',
       locale: vm.locale || STANDARD_LOCALE,
@@ -366,8 +375,13 @@ export function parseVmPackage(doc) {
   if (!isValidVmId(id)) return fail('invalid_id', 'vm.id 无效')
   const probe = { platform: vm.platform, family: vm.family }
   const codex = isCodexVm(probe)
-  if (vm.kernel != null && vm.kernel !== '' && !OS_CATALOG[vm.kernel]) {
+  const requestedKernel = vm.kernel != null && vm.kernel !== '' ? normalizeOsKernel(vm.kernel) : DEFAULT_KERNEL
+  if (vm.kernel != null && vm.kernel !== '' && !requestedKernel) {
     return fail('invalid_kernel', '未知系统')
+  }
+  const cragDebian13Package = isCragDebian13Kernel(requestedKernel)
+  if (codex && cragDebian13Package) {
+    return fail('invalid_create_dataplane', 'crag-debian13 仅支持 Anthropic CRAG 槽位')
   }
   let timezone = null
   if (vm.timezone != null && String(vm.timezone).trim() !== '') {
@@ -386,6 +400,8 @@ export function parseVmPackage(doc) {
   if (!dataplane.ok) return fail('invalid_package', dataplane.error || 'dataplane 无效')
   const cragVersion = parseCragKernelVersionPatch(vm.crag_kernel_version)
   if (!cragVersion.ok) return fail('invalid_package', cragVersion.error || 'crag_kernel_version 无效')
+  const effectiveDataplane = !codex && cragDebian13Package ? 'crag' : dataplane.value
+  const effectiveCragVersion = !codex && cragDebian13Package ? cragVersion.value || 'v2' : cragVersion.value
   const policy = parsePolicy(vm.policy, codex)
   if (!policy.ok) return policy
   const proxy = parseProxy(doc.proxy)
@@ -403,7 +419,7 @@ export function parseVmPackage(doc) {
         name: cleanText(vm.name, 80),
         platform: codex ? 'openai' : 'anthropic',
         family: codex ? 'codex' : 'claude',
-        kernel: OS_CATALOG[vm.kernel] ? vm.kernel : DEFAULT_KERNEL,
+        kernel: requestedKernel,
         timezone,
         timezone_source: source || (timezone ? 'manual' : 'auto'),
         locale: cleanText(vm.locale, 64) || STANDARD_LOCALE,
@@ -411,8 +427,8 @@ export function parseVmPackage(doc) {
         note: cleanText(vm.note, 240),
         persona_preset: persona,
         inference_engine: engine,
-        dataplane: dataplane.value,
-        crag_kernel_version: cragVersion.value,
+        dataplane: effectiveDataplane,
+        crag_kernel_version: effectiveCragVersion,
         auth_scheme: auth,
         proxy_cli_enabled: vm.proxy_cli_enabled === true,
         schedulable: vm.schedulable !== false,
@@ -538,10 +554,44 @@ function writeCredential(projectRoot, id, spec) {
     return { ok: true, account: saved[0] }
   }
   const home = path.join(projectRoot, 'vms', id, 'cli-home')
+  const vmPath = path.join(projectRoot, 'vms', `${id}.json`)
   const oauth = spec.credential.oauth
-  const file = writeWorkerCredentialFile(home, oauth)
+  let vmRecord = null
+  try {
+    vmRecord = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  } catch {}
+  let oauthToWrite = oauth
+  if (vmRecord && !isCodexVm(vmRecord)) {
+    const ensured = ensureVmSlotMachineProfile(vmRecord, {
+      accountUuid: oauth.account_uuid || null,
+      email: oauth.email || null,
+      orgUuid: oauth.org_uuid || null,
+      timezoneHint: vmRecord.proxy?.geo?.timezone || vmRecord.timezone || undefined,
+    })
+    if (ensured.profile) {
+      oauthToWrite = {
+        ...oauth,
+        machineProfile: toPublicSlotMachineProfile(ensured.profile),
+      }
+      if (ensured.changed) {
+        vmRecord.updated_at = new Date().toISOString()
+        atomicWriteJson(vmPath, vmRecord, { mode: 0o600 })
+      }
+    }
+  }
+  const file = writeWorkerCredentialFile(home, oauthToWrite)
   if (!file) return fail('credential_required', 'Claude 包需要 access_token、refresh_token 或 api_key')
-  persistOauthToVm(path.join(projectRoot, 'vms', `${id}.json`), oauth, { acceptLiveGrant: true, operatorImport: true })
+  persistOauthToVm(vmPath, oauthToWrite, { acceptLiveGrant: true, operatorImport: true })
+  try {
+    const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    if (saved && !isCodexVm(saved) && saved.machine_profile?.device_id) {
+      syncSlotClaudeProfileJson(home, saved, {
+        workDir: '/run/kin/work',
+        containerHome: slotHome(saved),
+        wipeAccountState: false,
+      })
+    }
+  } catch {}
   return { ok: true }
 }
 

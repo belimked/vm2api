@@ -11,8 +11,6 @@
  * `schedule_manual` are derived on every write so older readers keep working.
  */
 
-export const SCHEDULE_STATES = Object.freeze(['on', 'off', 'unschedulable', 'restricted'])
-
 /** Deterministic failures. Text is the panel label after 「不可调度 ·」. */
 const UNSCHEDULABLE_REASONS = Object.freeze({
   no_credential: '无凭证',
@@ -29,6 +27,7 @@ const UNSCHEDULABLE_REASONS = Object.freeze({
   proxy_required: '未绑代理',
   proxy_desynced: '代理失配',
   runtime_start_failed: '启动失败',
+  maintenance_failed: '自动维护失败',
   circuit_escalated: '熔断升级',
   legacy_unknown: '待确认',
   vm_stopped: '已关机',
@@ -66,6 +65,7 @@ export function holdTextOf(hold) {
 const RESTRICTED_SLOT = [
   { match: /^quota_5h/, text: '5h 限制' },
   { match: /^quota_7d/, text: '7d 限制' },
+  { match: /^quota_(\d+[mhd])/, text: (reason) => `${reason.match(/^quota_(\d+[mhd])/)[1]} 限制` },
   { match: /^(account_quota_exhausted|rate_limited|rate_limited_unknown|rpm_limited)$/, text: '限流中' },
   { match: /^[a-z]+_rate_limited$/, text: '限流中' },
   { match: /^(weekly_split_|fable_split|regular_split|fable_quota)/, text: '周额度切分' },
@@ -94,6 +94,7 @@ const RESTRICTED_NEW_SESSION = [
   { match: /^gate_(5h|7d)_draining$/, text: '临近闸线', soft: true },
   { match: /^seats_full$/, text: '席位满', soft: false },
   { match: /^sessions_full$/, text: '对话窗口满', soft: false },
+  { match: /^daily_session_limit$/, text: '今日新会话上限', soft: false },
   // Machine memory (host-memory-pressure.mjs): tight still takes new conversations when no machine has room.
 ]
 
@@ -104,12 +105,16 @@ const RESTRICTED_NEW_SESSION = [
  */
 const STATELESS = [
   /^(distill_blocked|policy_blocked|crag_policy_blocked|crag_opaque_429|refusal_guard|hard_regex.*|jev.*|decision_model.*)$/,
-  /^(content_filter_refusal|content_policy_refusal|usage_policy_refusal|third_party_client|invalid_request|entitlement_required|http_\d+)$/,
+  /^(content_filter_refusal|content_policy_refusal|usage_policy_refusal|third_party_client|invalid_request|invalid_request_schema|thinking_incompatible|entitlement_required|http_\d+)$/,
   /_repairable$/,
   /^(concurrency_limit|concurrency_disabled|rpm_limit|slot_busy|quota_band_inflight|refresh_pending)$/,
   /^(model_cooldown|fable_cooldown|fable_concurrency|fable_timeout|fable_plan_denied|fable_credits_required|fable_rate_limited|fable_requires_max|model_not_allowed|platform_mismatch|codex_vm)$/,
-  /^(quota_guard_request_too_large|no_eligible_accounts|pool_overload_cooldown|pool_rate_limited|rate_limited_request|vm_unschedulable)$/,
+  /^(quota_guard_request_too_large|no_eligible_accounts|pool_overload_cooldown|pool_rate_limited|rate_limited_request|vm_unschedulable|runtime_missing)$/,
   /^(wrap_connection_error|worker_transport_failure|worker_timeout|worker_process_exit|upstream_network_error|stream_interrupted|empty_response|incomplete_assistant|downstream_committed_or_incomplete|provider_timeout|client_cancelled|oauth_unconfirmed)$/,
+  // Quota reset-boundary write-guard rejections (stale pre-reset samples ignored; never restrict a slot).
+  /^(pre_reset_generation|pre_reset_started_at|pre_reset_probed_at|missing_reset_timing)$/,
+  // Worker answers that move the request to another slot without cooling this one down (continueWithoutCooldown).
+  /^(license_invalid|crag_prompt_replace_empty_unsupported)$/,
   // Seat placement labels (why this VM was picked), not a slot condition.
   /^sticky$/,
 ]
@@ -128,7 +133,10 @@ export function stateOfReason(reason) {
     return { state: 'restricted', scope: 'slot', soft: false, text: HOLD_REASONS[code] }
   }
   for (const row of RESTRICTED_SLOT) {
-    if (row.match.test(code)) return { state: 'restricted', scope: 'slot', soft: false, text: row.text }
+    if (row.match.test(code)) {
+      const text = typeof row.text === 'function' ? row.text(code) : row.text
+      return { state: 'restricted', scope: 'slot', soft: false, text }
+    }
   }
   for (const row of RESTRICTED_NEW_SESSION) {
     if (row.match.test(code)) return { state: 'restricted', scope: 'new_session', soft: row.soft, text: row.text }
@@ -257,7 +265,7 @@ export function applyClearHold(vm, reason, { tag = null, now = Date.now() } = {}
 const LEGACY_HOLD = /^(kernel_update|[a-z_]*_worker_reload)$/
 const LEGACY_PROXY_HOLD = /(egress_down|proxy_probe_failed|\|proxy=)/
 const LEGACY_GEO_HOLD = /^(geo_changed|geo_unreachable)\|proxy=([^|\s]+)/
-const LEGACY_DROP = /^(quota_5h|quota_7d|account_quota_exhausted|rate_limited|quota_refresh_failed)/
+const LEGACY_DROP = /^(quota_\d+[mhd]|account_quota_exhausted|rate_limited|quota_refresh_failed)/
 const LEGACY_START_FAILED = /runtime start failed|start|boot|container|docker|kernel/i
 
 /**
@@ -377,6 +385,7 @@ export function resolveSlotState({
   circuit = null,
   seats = null,
   sessions = null,
+  dailySessions = null,
   now = Date.now(),
 } = {}) {
   const textOf = (reason) => stateOfReason(reason)?.text || null
@@ -455,6 +464,13 @@ export function resolveSlotState({
   const sessionMax = Number(sessions?.max) || 0
   if (sessionMax > 0 && (Number(sessions?.active) || 0) >= sessionMax) {
     return restricted('sessions_full', null, 'new_session')
+  }
+  const dailyLimit = Number(dailySessions?.limit) || 0
+  const dailyBlocked =
+    dailySessions?.blocked === true ||
+    (dailyLimit > 0 && (Number(dailySessions?.used) || 0) + (Number(dailySessions?.pending) || 0) >= dailyLimit)
+  if (dailyBlocked) {
+    return restricted('daily_session_limit', dailySessions?.reset_at_ms || null, 'new_session', false)
   }
   return { ...base, schedule_state: 'on' }
 }

@@ -8,8 +8,10 @@
 import crypto from 'node:crypto'
 import { resolveStoreDb } from '../db/database.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
+import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
+import { disableTwoFactor } from '../core/panel-2fa.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -140,6 +142,10 @@ export class PanelUserStore {
   rebind(db) {
     this.db = db
     this.repo = new UsersRepo(db)
+    getCacheRuntime()
+      .entity.invalidateUsers()
+      .catch(() => {})
+    notifyDbTablesMutated(['users'])
   }
 
   list() {
@@ -150,8 +156,16 @@ export class PanelUserStore {
     return this.repo.getById(id)
   }
 
+  getByIdAsync(id) {
+    return this.repo.getByIdAsync(id)
+  }
+
   getByUsername(username) {
     return this.repo.getByUsername(username)
+  }
+
+  getByUsernameAsync(username) {
+    return this.repo.getByUsernameAsync(username)
   }
 
   countEnabledAdmins() {
@@ -272,6 +286,8 @@ export class PanelUserStore {
     }
     // Validate deletion first; a failed slot write must leave the user available for retry.
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
-    return this.repo.remove(id)
+    const removed = this.repo.remove(id)
+    if (removed) disableTwoFactor(rec.username, { db: this.db })
+    return removed
   }
 }

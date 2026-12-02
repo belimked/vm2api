@@ -22,6 +22,96 @@ import {
 } from './credential-mode.mjs'
 import { resolveAuthScheme } from './auth-scheme.mjs'
 import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identity.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { validTimezone } from '../core/timezone.mjs'
+import { isCodexVm } from '../vm/vm-kind.mjs'
+import { isHexDeviceId } from '../identity/workstation-fingerprint.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { activeCragManifestForSlot, supportsSlotMachineProfileKernel } from '../vm/slot-engine.mjs'
+
+const credentialRefreshTail = new Map()
+const OAUTH_DISTRIBUTED_LOCK_TTL_MS = 30_000
+const OAUTH_DISTRIBUTED_LOCK_WAIT_MS = 25_000
+const OAUTH_DISTRIBUTED_LOCK_RETRY_MS = 50
+
+const OAUTH_REFRESH_LOCK_BUSY_CODE = 'oauth_refresh_lock_busy'
+
+function makeRefreshLockBusyError(key) {
+  const err = new Error(`OAuth refresh lock busy for ${key}`)
+  err.code = OAUTH_REFRESH_LOCK_BUSY_CODE
+  err.retryable = true
+  return err
+}
+
+/**
+ * Per-key refresh serialization (SSOT shared across Claude & Codex).
+ * Always serializes locally first, then (for Codex keys or `opts.distributed === true`)
+ * acquires a Redis distributed lock (`lock:oauth_refresh:<key>`) when Redis is ready so
+ * multi-instance deployments never double-spend single-use OpenAI refresh tokens.
+ * - Fail-open when Redis is unavailable or errors (`!hasRedis` / `backend === 'failopen'`).
+ * - Fail-closed (`oauth_refresh_lock_busy`) when Redis is healthy and confirms a peer instance
+ *   still owns the lock past `waitMs`, preventing concurrent single-use refresh token replay.
+ */
+export function withCredentialRefreshLock(key, fn, opts = {}) {
+  const cacheClient = opts?.cacheClient || getCacheRuntime()?.client || null
+  const localKey = opts?.cacheClient?.instanceId ? `${opts.cacheClient.instanceId}:${key}` : key
+  const prev = credentialRefreshTail.get(localKey) || Promise.resolve()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const tail = prev.catch(() => {}).then(() => gate)
+  credentialRefreshTail.set(localKey, tail)
+  const useDistributed =
+    opts?.distributed === true || (opts?.distributed !== false && String(key || '').startsWith('codex:'))
+  const ttlMs = Math.max(1_000, Number(opts?.ttlMs) || OAUTH_DISTRIBUTED_LOCK_TTL_MS)
+  const waitMs = Math.max(0, Number(opts?.waitMs ?? OAUTH_DISTRIBUTED_LOCK_WAIT_MS))
+  const retryDelayMs = Math.max(10, Number(opts?.retryDelayMs) || OAUTH_DISTRIBUTED_LOCK_RETRY_MS)
+
+  return prev
+    .catch(() => {})
+    .then(async () => {
+      let distributedLock = null
+      let renewTimer = null
+      const lockName = `oauth_refresh:${key}`
+      try {
+        if (useDistributed && cacheClient?.hasRedis && typeof cacheClient.acquireDistributedLock === 'function') {
+          let res = null
+          try {
+            res = await cacheClient.acquireDistributedLock(lockName, { ttlMs, waitMs, retryDelayMs })
+          } catch {
+            res = null // Redis transport error -> fail-open to local execution
+          }
+          if (res?.acquired && res.token && res.backend === 'redis') {
+            distributedLock = res
+            if (ttlMs >= 2_000 && typeof cacheClient.renewDistributedLock === 'function') {
+              renewTimer = setInterval(
+                () => {
+                  cacheClient.renewDistributedLock(lockName, distributedLock, ttlMs).catch(() => {})
+                },
+                Math.floor(ttlMs / 2),
+              )
+              renewTimer.unref?.()
+            }
+          } else if (res && res.acquired === false && res.backend === 'redis') {
+            // Redis is healthy and confirmed a peer instance still holds the lock:
+            // never execute fn() concurrently or we risk revoking single-use refresh tokens.
+            throw makeRefreshLockBusyError(key)
+          }
+        }
+        return await fn()
+      } finally {
+        if (renewTimer) clearInterval(renewTimer)
+        if (distributedLock && typeof cacheClient?.releaseDistributedLock === 'function') {
+          try {
+            await cacheClient.releaseDistributedLock(lockName, distributedLock)
+          } catch {}
+        }
+        release()
+        if (credentialRefreshTail.get(localKey) === tail) credentialRefreshTail.delete(localKey)
+      }
+    })
+}
 
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
 
@@ -34,7 +124,7 @@ export const REFRESH_SKEW_MS = 5 * 60 * 1000
  */
 export const PROACTIVE_REFRESH_SKEW_MS = 15 * 60 * 1000
 
-export const SENSITIVE_CREDENTIAL_KEYS = [
+const SENSITIVE_CREDENTIAL_KEYS = [
   'access_token',
   'refresh_token',
   'session_key',
@@ -57,12 +147,6 @@ export function needsRefresh(expiresAt, now = Date.now(), skewMs = REFRESH_SKEW_
   const ms = expiresAtToMs(expiresAt)
   if (!ms) return true
   return ms - now <= skewMs
-}
-
-export function isFullyExpired(expiresAt, now = Date.now()) {
-  const ms = expiresAtToMs(expiresAt)
-  if (!ms) return true
-  return ms <= now
 }
 
 export function normalizeOauth(cred = {}) {
@@ -114,23 +198,6 @@ export function stripCredentialSecrets(claude = {}) {
   return out
 }
 
-/** Metadata-only apply. Never copies live tokens onto cfg. */
-export function applyOauthToCfg(cfg, cred) {
-  if (!cfg?.vm) return cfg
-  const n = normalizeOauth(cred)
-  if (n.expires_at) cfg.vm.expires_at = n.expires_at
-  if (n.email) cfg.vm.email = n.email
-  if (n.account_uuid) cfg.vm.account_uuid = n.account_uuid
-  if (n.org_uuid) cfg.vm.org_uuid = n.org_uuid
-  cfg.vm.has_access = !!(n.access_token || cred.has_access || cfg.vm.has_access)
-  cfg.vm.has_refresh = !!(n.refresh_token || cred.has_refresh || cfg.vm.has_refresh)
-  cfg.vm.refresh_error = null
-  delete cfg.vm.access_token
-  delete cfg.vm.refresh_token
-  delete cfg.vm.session_key
-  return cfg
-}
-
 /** The Go worker's only credential file. Official CLI name is `.credentials.json`. */
 export function slotWorkerCredentialPath(homeDir) {
   if (!homeDir) return null
@@ -152,7 +219,7 @@ function deleteSlotCredentialEmailKeys(target) {
 }
 
 /** Strip email attributes from an Anthropic slot credentials.json document so the VM never sees them. */
-export function stripSlotCredentialEmail(doc) {
+function stripSlotCredentialEmail(doc) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { changed: false, doc }
   let changed = deleteSlotCredentialEmailKeys(doc)
   if (deleteSlotCredentialEmailKeys(doc.claudeAiOauth)) changed = true
@@ -174,6 +241,49 @@ export function stripSlotCredentialEmailBytes(raw) {
   return { changed: true, data: Buffer.from(`${JSON.stringify(doc, null, 2)}\n`, 'utf8') }
 }
 
+function lstatOrNull(target) {
+  try {
+    return fs.lstatSync(target)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null
+    throw error
+  }
+}
+
+function unsafeCredentialPathError(message) {
+  const err = new Error(message)
+  err.code = 'unsafe_credential_path'
+  return err
+}
+
+/**
+ * Reject host-side symlink traversal on container-writable slot paths
+ * (`cli-home`, `.claude`, `credentials.json`, and its lock/attempt sidecars).
+ * `.credentials.json` is intentionally excluded because it is the official
+ * relative symlink alias pointing at `credentials.json`.
+ */
+export function assertSafeSlotCredentialPaths(homeDir) {
+  if (!homeDir) return { ok: false, reason: 'home_missing' }
+  const homeStat = lstatOrNull(homeDir)
+  if (homeStat && (homeStat.isSymbolicLink() || !homeStat.isDirectory())) {
+    throw unsafeCredentialPathError('slot cli-home must be a real directory')
+  }
+  const claudeDir = path.join(homeDir, '.claude')
+  const claudeStat = lstatOrNull(claudeDir)
+  if (claudeStat) {
+    if (claudeStat.isSymbolicLink() || !claudeStat.isDirectory()) {
+      throw unsafeCredentialPathError('slot .claude must be a real directory')
+    }
+    for (const name of ['credentials.json', 'credentials.json.lock', 'credentials.json.refresh-attempt']) {
+      const entryStat = lstatOrNull(path.join(claudeDir, name))
+      if (entryStat && (entryStat.isSymbolicLink() || !entryStat.isFile())) {
+        throw unsafeCredentialPathError(`slot ${name} must be a regular file`)
+      }
+    }
+  }
+  return { ok: true, claudeDir, file: path.join(claudeDir, 'credentials.json') }
+}
+
 /** Remove legacy email fields from an existing slot credentials.json in place without rewriting clean files. */
 export function stripWorkerCredentialEmail(homeDir, { uid, gid } = {}) {
   const file = slotWorkerCredentialPath(homeDir)
@@ -181,6 +291,7 @@ export function stripWorkerCredentialEmail(homeDir, { uid, gid } = {}) {
   let raw
   let prevMode = 0o600
   try {
+    assertSafeSlotCredentialPaths(homeDir)
     const st = fs.lstatSync(file)
     if (!st.isFile()) return { changed: false }
     prevMode = st.mode & 0o777
@@ -262,6 +373,11 @@ export function ensureOfficialCredentialLink(homeDir, { uid, gid, create = false
   const workerFile = path.join(claudeDir, 'credentials.json')
   const officialFile = path.join(claudeDir, '.credentials.json')
   if (!homeDir) return { wrote: false, error: 'home missing' }
+  try {
+    assertSafeSlotCredentialPaths(homeDir)
+  } catch (error) {
+    return { wrote: false, linked: false, error: error?.code || 'unsafe_credential_path' }
+  }
   const workerGrant = regularOauthGrant(workerFile)
   const adopt =
     !!adoptOfficial &&
@@ -330,6 +446,7 @@ export function readWorkerCredentialFile(homeDir) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
   try {
+    assertSafeSlotCredentialPaths(homeDir)
     if (!fs.existsSync(file)) return null
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
     const api = doc?.anthropicApiKey && typeof doc.anthropicApiKey === 'object' ? doc.anthropicApiKey : null
@@ -386,6 +503,9 @@ export function readWorkerCredentialFile(homeDir) {
         auth_scheme: doc.authScheme || doc.auth_scheme || oauth.authScheme || oauth.auth_scheme,
       }),
       _token_version: oauth.kinGeneration || oauth.kin_generation || null,
+      ...(doc.machineProfile || doc.machine_profile
+        ? { machine_profile: toPublicSlotMachineProfile(doc.machineProfile || doc.machine_profile) }
+        : {}),
     }
   } catch {
     return null
@@ -463,6 +583,7 @@ export function slotUidGidFromHomeDir(homeDir) {
 
 export function ensureSlotClaudeOwnership(homeDir, uid = null, gid = null) {
   if (!homeDir) return
+  assertSafeSlotCredentialPaths(homeDir)
   let u = uid
   let g = gid
   if (u == null || g == null) {
@@ -478,7 +599,10 @@ export function ensureSlotClaudeOwnership(homeDir, uid = null, gid = null) {
   fs.mkdirSync(claudeDir, { recursive: true, mode: 0o700 })
   for (const p of [homeDir, claudeDir, ...SLOT_CLAUDE_FILES.map((name) => path.join(claudeDir, name))]) {
     try {
-      if (fs.existsSync(p)) fs.chownSync(p, user, group)
+      const st = lstatOrNull(p)
+      if (!st) continue
+      if (st.isSymbolicLink()) fs.lchownSync(p, user, group)
+      else fs.chownSync(p, user, group)
     } catch {}
   }
 }
@@ -494,19 +618,260 @@ function chownSlotCredentialFile(homeDir, file) {
 
 function sealSlotCredentialFile(file) {
   if (!file) return
-  // Slot Claude must not rewrite the shared RT; that drops kinGeneration.
+  // Slot processes must never rewrite panel credentials.json.
   try {
     fs.chmodSync(file, 0o444)
   } catch {}
 }
 
+/**
+ * Restore panel SSOT invariants after an in-place panel refresh: strip any email,
+ * keep slot ownership + 0444 read-only seal, and relink `.credentials.json` without
+ * ever adopting a slot-written regular file.
+ */
+export function sealWorkerCredentialFile(homeDir) {
+  const file = slotWorkerCredentialPath(homeDir)
+  if (!file) return { sealed: false, reason: 'missing' }
+  assertSafeSlotCredentialPaths(homeDir)
+  const st = lstatOrNull(file)
+  if (!st || !st.isFile()) return { sealed: false, reason: 'missing' }
+  stripWorkerCredentialEmail(homeDir)
+  chownSlotCredentialFile(homeDir, file)
+  sealSlotCredentialFile(file)
+  ensureOfficialCredentialLink(homeDir, { ...slotUidGidFromHomeDir(homeDir), adoptOfficial: false })
+  return { sealed: true, path: file }
+}
+
+function resolveCredentialPublicMachineProfile(homeDir, cred = {}, options = {}) {
+  if (options?.includeMachineProfile === false) return null
+  const explicit =
+    options?.machineProfile ||
+    options?.machine_profile ||
+    options?.vm?.machine_profile ||
+    options?.vm?.machineProfile ||
+    cred?.machineProfile ||
+    cred?.machine_profile
+  if (explicit && typeof explicit === 'object') {
+    return toPublicSlotMachineProfile(explicit)
+  }
+  const identity = flattenOauthIdentity(cred)
+  const nextUuid = String(identity.account_uuid || cred?.account_uuid || cred?.accountUuid || '').trim()
+  const file = slotWorkerCredentialPath(homeDir)
+  if (file) {
+    try {
+      const prevDoc = JSON.parse(fs.readFileSync(file, 'utf8'))
+      const prevUuid = String(prevDoc?.claudeAiOauth?.accountUuid || prevDoc?.claudeAiOauth?.account_uuid || '').trim()
+      const prevMp = prevDoc?.machineProfile || prevDoc?.machine_profile
+      if (prevMp && typeof prevMp === 'object' && (!nextUuid || !prevUuid || prevUuid === nextUuid)) {
+        return toPublicSlotMachineProfile(prevMp)
+      }
+    } catch {}
+  }
+  if (homeDir) {
+    try {
+      const slotDir = path.dirname(path.resolve(homeDir))
+      const vmsDir = path.dirname(slotDir)
+      if (path.basename(homeDir) === 'cli-home' && path.basename(vmsDir) === 'vms') {
+        const projectRoot = path.dirname(vmsDir)
+        const vmPath = path.join(vmsDir, `${path.basename(slotDir)}.json`)
+        if (fs.existsSync(vmPath)) {
+          const vmDoc = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+          const vmUuid = String(vmDoc?.claude?.account_uuid || vmDoc?.account_uuid || '').trim()
+          if (vmDoc?.machine_profile && (!nextUuid || !vmUuid || vmUuid === nextUuid)) {
+            const manifest = activeCragManifestForSlot(projectRoot, vmDoc, homeDir)
+            if (
+              supportsSlotMachineProfileKernel({
+                manifest,
+                capabilities: options?.capabilities || vmDoc?.workerStatus?.capabilities || null,
+                version: options?.cragVersion || null,
+              })
+            ) {
+              return toPublicSlotMachineProfile(vmDoc.machine_profile)
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  return null
+}
+
+/**
+ * Dual-write Claude CLI onboarding + 64-hex `userID` / `machineID` into both
+ * `cli-home/.claude.json` and `cli-home/.claude/.claude.json` without exposing email.
+ */
+export function syncSlotClaudeProfileJson(
+  homeDir,
+  vm = null,
+  { workDir = '/run/kin/work', containerHome = '/home/kincli', wipeAccountState = false } = {},
+) {
+  if (!homeDir) return { wrote: false }
+  assertSafeSlotCredentialPaths(homeDir)
+  const configDir = path.join(homeDir, '.claude')
+  const privileged = typeof process.getuid === 'function' && process.getuid() === 0
+  const owner = runtimeFileOwner(vm)
+  const created = fs.mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  const homeStat = lstatOrNull(homeDir)
+  if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) return { wrote: false }
+  if (created && privileged) {
+    try {
+      fs.chownSync(homeDir, owner.uid, owner.gid)
+    } catch {}
+  }
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  if (privileged) {
+    try {
+      fs.chownSync(configDir, owner.uid, owner.gid)
+    } catch {}
+  }
+  const mp = vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null
+  const deviceId = isHexDeviceId(mp?.device_id)
+    ? mp.device_id
+    : isHexDeviceId(vm?.fingerprint?.device_id) && mp
+      ? vm.fingerprint.device_id
+      : ''
+  const machineId = isHexDeviceId(mp?.machine_id) ? mp.machine_id : deviceId
+  const accountUuid = String(vm?.claude?.account_uuid || vm?.account_uuid || '').trim()
+  const orgUuid = String(vm?.claude?.org_uuid || vm?.org_uuid || '').trim()
+
+  let wroteAny = false
+  for (const file of [path.join(configDir, '.claude.json'), path.join(homeDir, '.claude.json')]) {
+    let doc = {}
+    let mode = 0o600
+    let uid = privileged ? owner.uid : null
+    let gid = privileged ? owner.gid : null
+    let existed = false
+    try {
+      const st = lstatOrNull(file)
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) continue
+        existed = true
+        mode = st.mode & 0o777
+        uid = st.uid
+        gid = st.gid
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        doc = wipeAccountState ? {} : parsed
+      }
+    } catch {
+      continue
+    }
+
+    let changed = !existed || wipeAccountState
+    if (doc.hasCompletedOnboarding !== true) {
+      doc.hasCompletedOnboarding = true
+      changed = true
+    }
+    if (typeof doc.theme !== 'string' || !doc.theme) {
+      doc.theme = 'dark'
+      changed = true
+    }
+    if (deviceId && doc.userID !== deviceId) {
+      doc.userID = deviceId
+      changed = true
+    }
+    if (machineId && doc.machineID !== machineId) {
+      doc.machineID = machineId
+      changed = true
+    }
+    if (accountUuid) {
+      const prevAcct = doc.oauthAccount && typeof doc.oauthAccount === 'object' ? doc.oauthAccount : {}
+      const nextAcct = {
+        accountUuid,
+        ...(orgUuid ? { organizationUuid: orgUuid } : {}),
+      }
+      if (
+        prevAcct.accountUuid !== nextAcct.accountUuid ||
+        (nextAcct.organizationUuid || '') !== (prevAcct.organizationUuid || '') ||
+        Object.hasOwn(prevAcct, 'emailAddress') ||
+        Object.hasOwn(prevAcct, 'email')
+      ) {
+        doc.oauthAccount = nextAcct
+        changed = true
+      }
+    } else if (wipeAccountState && Object.hasOwn(doc, 'oauthAccount')) {
+      delete doc.oauthAccount
+      changed = true
+    }
+    if (deleteSlotCredentialEmailKeys(doc)) changed = true
+
+    if (!doc.projects || typeof doc.projects !== 'object' || Array.isArray(doc.projects)) {
+      doc.projects = {}
+      changed = true
+    }
+    for (const folder of [workDir, containerHome].filter(Boolean)) {
+      const current = doc.projects[folder]
+      const project = current && typeof current === 'object' && !Array.isArray(current) ? current : {}
+      if (project.hasTrustDialogAccepted === true) continue
+      project.hasTrustDialogAccepted = true
+      doc.projects[folder] = project
+      changed = true
+    }
+    if (!changed) continue
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmp, `${JSON.stringify(doc)}\n`, { mode })
+    if (uid != null) {
+      try {
+        fs.chownSync(tmp, uid, gid)
+      } catch {}
+    }
+    fs.renameSync(tmp, file)
+    wroteAny = true
+  }
+  return { wrote: wroteAny, userID: deviceId || null, machineID: machineId || null }
+}
+
+/**
+ * Wipe per-account session, continuation, and telemetry caches inside `vms/<id>`
+ * on account swap, credential clear, or full slot reset.
+ */
+export function wipeSlotSessionAndTelemetryState(slotDir) {
+  if (!slotDir) return { removed: [] }
+  const slotStat = lstatOrNull(slotDir)
+  if (!slotStat || slotStat.isSymbolicLink() || !slotStat.isDirectory()) return { removed: [] }
+  const targets = [
+    ['run', 'work', '.crag-sessions'],
+    ['cli-home', '.claude', 'crag-v3-continuations'],
+    ['run', 'telemetry-upload.log'],
+    ['cli-home', '.claude', 'telemetry'],
+  ]
+  const removed = []
+  for (const segments of targets) {
+    let current = slotDir
+    let safe = true
+    for (let i = 0; i < segments.length - 1; i++) {
+      current = path.join(current, segments[i])
+      const st = lstatOrNull(current)
+      if (!st) {
+        safe = false
+        break
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        safe = false
+        break
+      }
+    }
+    if (!safe) continue
+    const leaf = path.join(current, segments[segments.length - 1])
+    const leafStat = lstatOrNull(leaf)
+    if (!leafStat) continue
+    try {
+      fs.rmSync(leaf, { recursive: true, force: true })
+      removed.push(segments.join('/'))
+    } catch {}
+  }
+  return { removed }
+}
+
 /** Write slot credentials.json for imports and worker-owned credential updates. */
 
-export function writeWorkerCredentialFile(homeDir, cred) {
+export function writeWorkerCredentialFile(homeDir, cred, options = {}) {
   const file = slotWorkerCredentialPath(homeDir)
   if (!file) return null
+  assertSafeSlotCredentialPaths(homeDir)
   const mode = credentialModeFromOauth(cred)
   const authScheme = resolveAuthScheme({ mode, auth_scheme: cred.auth_scheme || cred.authScheme })
+  const publicProfile = resolveCredentialPublicMachineProfile(homeDir, cred, options)
   if (mode === 'apikey') {
     const apiKey = String(cred.api_key || cred.apiKey || cred.access_token || cred.accessToken || '').trim()
     if (!apiKey) return null
@@ -524,6 +889,7 @@ export function writeWorkerCredentialFile(homeDir, cred) {
           apiKey,
           baseUrl: cred.base_url || cred.baseUrl || 'https://api.anthropic.com',
         },
+        ...(publicProfile ? { machineProfile: publicProfile } : {}),
       },
       { mode: 0o600 },
     )
@@ -575,7 +941,15 @@ export function writeWorkerCredentialFile(homeDir, cred) {
   try {
     if (fs.existsSync(file)) fs.chmodSync(file, 0o600)
   } catch {}
-  atomicWriteJson(file, { type: mode, authScheme, kinGeneration: generation, claudeAiOauth: oauth }, { mode: 0o600 })
+  const doc = {
+    type: mode,
+    authScheme,
+    kinGeneration: generation,
+    claudeAiOauth: oauth,
+    ...(publicProfile ? { machineProfile: publicProfile } : {}),
+  }
+  stripSlotCredentialEmail(doc)
+  atomicWriteJson(file, doc, { mode: 0o600 })
   chownSlotCredentialFile(homeDir, file)
   sealSlotCredentialFile(file)
   ensureOfficialCredentialLink(homeDir, { adoptOfficial: false })
@@ -687,11 +1061,15 @@ export function restoreScheduleAfterLiveCredential(vm, { operatorImport = false 
   return vm
 }
 
-export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operatorImport = false } = {}) {
+export function persistOauthToVm(
+  vmPath,
+  cred,
+  { acceptLiveGrant = false, operatorImport = false, forceReseed = false } = {},
+) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   const prev = vm.claude || {}
-  const prevRevoked = /oauth_revoked|token has been revoked/i.test(
+  const prevRevoked = /oauth_revoked|token has been revoked|token_revoked|invalidated oauth token/i.test(
     String(prev.refresh_error || prev.temp_unschedulable_reason || vm.schedule_disabled_reason || ''),
   )
   const prevExp = expiresAtToMs(prev.expires_at)
@@ -747,6 +1125,20 @@ export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operat
   } else {
     delete vm.claude.has_api_key
   }
+  if (!isCodexVm(vm) && (vm.claude.account_uuid || vm.claude.email || vm.machine_profile)) {
+    const { profile } = ensureVmSlotMachineProfile(
+      vm,
+      {
+        accountUuid: vm.claude.account_uuid || null,
+        email: vm.claude.email || null,
+        orgUuid: vm.claude.org_uuid || null,
+        timezoneHint: validTimezone(vm.proxy?.geo?.timezone) || validTimezone(vm.timezone) || undefined,
+      },
+      { forceReseed },
+    )
+    if (!vm.timezone && profile?.timezone) vm.timezone = profile.timezone
+    if (!vm.locale && profile?.locale) vm.locale = profile.locale
+  }
   if (prevRevoked && !rotated && !acceptLiveGrant) {
     vm.claude.refresh_error = prev.refresh_error || 'oauth_revoked'
     vm.updated_at = new Date().toISOString()
@@ -756,39 +1148,148 @@ export function persistOauthToVm(vmPath, cred, { acceptLiveGrant = false, operat
   vm.claude.refresh_error = null
   vm.claude.refreshed_at = new Date().toISOString()
   vm.claude._token_version = n._token_version || Date.now()
-  clearClaudeAuthCooldown(vm.claude)
+  clearClaudeAuthCooldown(vm)
   restoreScheduleAfterLiveCredential(vm, { operatorImport })
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
-function isQuotaParkReason(reason) {
-  return /^(quota_5h|quota_7d)|account_quota_exhausted|^rate_limited$/i.test(String(reason || ''))
+export function isQuotaParkReason(reason) {
+  return /^quota_\d+[mhd]|account_quota_exhausted|^rate_limited$/i.test(String(reason || ''))
 }
 
-function clearClaudeAuthCooldown(claude = {}) {
-  delete claude.temp_unschedulable_until
-  delete claude.temp_unschedulable_reason
-  delete claude.oauth_401_generation
-  return claude
+function parseTempParkUntilMs(raw) {
+  if (raw == null || raw === '') return 0
+  const n = Number(raw)
+  if (Number.isFinite(n) && n > 0) return Math.floor(n)
+  if (typeof raw === 'string') {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
+  }
+  return 0
+}
+
+/**
+ * SSOT reader for temporary unschedulable / cooldown park fields on a VM record or summary.
+ * Prefers an active future deadline over an expired/stale mirror so legacy skewed records
+ * never mask a live park.
+ */
+export function readVmTempPark(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return { until: null, reason: null, active: false }
+  const claudeUntil = parseTempParkUntilMs(vm.claude?.temp_unschedulable_until)
+  const topUntil = parseTempParkUntilMs(vm.temp_unschedulable_until)
+  const claudeReason = String(vm.claude?.temp_unschedulable_reason || '').trim() || null
+  const topReason = String(vm.temp_unschedulable_reason || '').trim() || null
+
+  let until = 0
+  let reason = null
+  if (claudeUntil > now && topUntil > now) {
+    if (claudeUntil >= topUntil) {
+      until = claudeUntil
+      reason = claudeReason || topReason
+    } else {
+      until = topUntil
+      reason = topReason || claudeReason
+    }
+  } else if (claudeUntil > now) {
+    until = claudeUntil
+    reason = claudeReason || topReason
+  } else if (topUntil > now) {
+    until = topUntil
+    reason = topReason || claudeReason
+  } else {
+    until = claudeUntil || topUntil
+    reason = claudeReason || topReason
+  }
+  return {
+    until: until > 0 ? until : null,
+    reason,
+    active: until > now,
+  }
+}
+
+/**
+ * SSOT writer for temporary unschedulable / cooldown park fields.
+ * Always keeps `vm.claude.temp_unschedulable_*` and top-level `vm.temp_unschedulable_*`
+ * identical, and deletes both `until` fields whenever `until <= now`.
+ */
+export function setVmTempPark(vm, { until = null, reason = null, now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  vm.claude = { ...(vm.claude || {}) }
+  const untilMs = parseTempParkUntilMs(until)
+  if (untilMs > now) {
+    vm.claude.temp_unschedulable_until = untilMs
+    vm.temp_unschedulable_until = untilMs
+  } else {
+    delete vm.claude.temp_unschedulable_until
+    delete vm.temp_unschedulable_until
+  }
+  const why = reason != null ? String(reason).trim() : ''
+  if (why) {
+    vm.claude.temp_unschedulable_reason = why
+    vm.temp_unschedulable_reason = why
+  } else {
+    delete vm.claude.temp_unschedulable_reason
+    delete vm.temp_unschedulable_reason
+  }
+  return vm
+}
+
+/** SSOT clearer for temporary unschedulable / cooldown park fields across both mirrors. */
+export function clearVmTempPark(vm, { clearGeneration = false } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  if (vm.claude && typeof vm.claude === 'object') {
+    vm.claude = { ...vm.claude }
+    delete vm.claude.temp_unschedulable_until
+    delete vm.claude.temp_unschedulable_reason
+    if (clearGeneration) delete vm.claude.oauth_401_generation
+  }
+  delete vm.temp_unschedulable_until
+  delete vm.temp_unschedulable_reason
+  return vm
+}
+
+function findPreservedQuotaPark(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return null
+  const topUntil = parseTempParkUntilMs(vm.temp_unschedulable_until)
+  const claudeUntil = parseTempParkUntilMs(vm.claude?.temp_unschedulable_until)
+  const topReason = String(vm.temp_unschedulable_reason || '').trim() || null
+  const claudeReason = String(vm.claude?.temp_unschedulable_reason || '').trim() || null
+
+  const topIsQuota = isQuotaParkReason(topReason) && (topUntil > now || topUntil === 0)
+  const claudeIsQuota = isQuotaParkReason(claudeReason) && (claudeUntil > now || claudeUntil === 0)
+  if (topIsQuota && claudeIsQuota) {
+    return topUntil >= claudeUntil
+      ? { until: topUntil || null, reason: topReason }
+      : { until: claudeUntil || null, reason: claudeReason }
+  }
+  if (topIsQuota) return { until: topUntil || null, reason: topReason }
+  if (claudeIsQuota) return { until: claudeUntil || null, reason: claudeReason }
+  return null
+}
+
+function clearClaudeAuthCooldown(vm, { now = Date.now() } = {}) {
+  if (!vm || typeof vm !== 'object') return vm
+  const preservedQuota = findPreservedQuotaPark(vm, { now })
+  if (preservedQuota) {
+    setVmTempPark(vm, { until: preservedQuota.until, reason: preservedQuota.reason, now })
+    if (vm.claude && typeof vm.claude === 'object') {
+      vm.claude = { ...vm.claude }
+      delete vm.claude.oauth_401_generation
+    }
+    return vm
+  }
+  return clearVmTempPark(vm, { clearGeneration: true })
 }
 
 /** Quota / 429 / account cooldown: same temp_unschedulable_* store as auth park. */
 export function markVmRestriction(vmPath, { until, reason } = {}) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  vm.claude = { ...(vm.claude || {}) }
-  const untilMs = Number(until) || 0
-  if (untilMs > Date.now()) {
-    vm.claude.temp_unschedulable_until = untilMs
-    vm.temp_unschedulable_until = untilMs
-  }
-  const why = reason || 'restricted'
-  vm.claude.temp_unschedulable_reason = why
-  vm.temp_unschedulable_reason = why
+  setVmTempPark(vm, { until, reason: reason || 'restricted' })
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
@@ -796,22 +1297,22 @@ export function markVmRestriction(vmPath, { until, reason } = {}) {
 export function clearVmQuotaRestriction(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  const reason = vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
-  if (!isQuotaParkReason(reason)) return vm
-  vm.claude = { ...(vm.claude || {}) }
-  delete vm.claude.temp_unschedulable_until
-  delete vm.claude.temp_unschedulable_reason
-  delete vm.temp_unschedulable_until
-  delete vm.temp_unschedulable_reason
+  const park = readVmTempPark(vm)
+  if (!isQuotaParkReason(park.reason)) return vm
+  clearVmTempPark(vm)
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
 function isRecoverableCooldownReason(reason) {
   const text = String(reason || '')
   if (!text) return true
-  if (/oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|credential_refresh_failed/i.test(text)) {
+  if (
+    /oauth_revoked|oauth_invalid_grant|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|credential_refresh_failed/i.test(
+      text,
+    )
+  ) {
     return false
   }
   return true
@@ -821,19 +1322,15 @@ function isRecoverableCooldownReason(reason) {
 export function clearRecoverableVmCooldown(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  const reason = vm.claude?.temp_unschedulable_reason || vm.temp_unschedulable_reason
-  if (!isRecoverableCooldownReason(reason)) return vm
-  vm.claude = { ...(vm.claude || {}) }
-  delete vm.claude.temp_unschedulable_until
-  delete vm.claude.temp_unschedulable_reason
-  delete vm.temp_unschedulable_until
-  delete vm.temp_unschedulable_reason
+  const park = readVmTempPark(vm)
+  if (!isRecoverableCooldownReason(park.reason)) return vm
+  clearVmTempPark(vm)
   if (vm.codex?.extra?.codex_limited_until) {
     vm.codex = { ...vm.codex, extra: { ...vm.codex.extra } }
     delete vm.codex.extra.codex_limited_until
   }
   vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm)
+  atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
@@ -845,30 +1342,8 @@ export function markVmAuthCooldown(
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
   vm.claude = stripCredentialSecrets({ ...(vm.claude || {}) })
-  const untilMs = Number(until) || 0
-  if (untilMs > Date.now()) vm.claude.temp_unschedulable_until = untilMs
-  vm.claude.temp_unschedulable_reason = reason || 'authentication_failed_after_refresh'
+  setVmTempPark(vm, { until, reason: reason || 'authentication_failed_after_refresh' })
   if (generation != null && generation !== '') vm.claude.oauth_401_generation = generation
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  return vm
-}
-
-/** Panel saw a still-fresh worker ticket: drop leftover 401 park only. Never un-revoke. */
-export function healLeftoverAuthState(vmPath) {
-  if (!vmPath || !fs.existsSync(vmPath)) return null
-  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  if (!vm.claude) return vm
-  const reason = String(
-    vm.schedule_disabled_reason || vm.claude.refresh_error || vm.claude.temp_unschedulable_reason || '',
-  )
-  if (isQuotaParkReason(vm.claude.temp_unschedulable_reason || vm.temp_unschedulable_reason)) return vm
-  if (/oauth_revoked|oauth_invalid_grant|token has been revoked/i.test(reason)) return vm
-  const had =
-    vm.claude.temp_unschedulable_until || vm.claude.temp_unschedulable_reason || vm.claude.oauth_401_generation
-  if (!had) return vm
-  vm.claude = stripCredentialSecrets({ ...vm.claude })
-  clearClaudeAuthCooldown(vm.claude)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
@@ -878,21 +1353,31 @@ export function healLeftoverAuthState(vmPath) {
 export function clearVmAuthCooldown(vmPath) {
   if (!vmPath || !fs.existsSync(vmPath)) return null
   const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-  if (!vm.claude) return vm
-  if (isQuotaParkReason(vm.claude.temp_unschedulable_reason || vm.temp_unschedulable_reason)) return vm
+  const park = readVmTempPark(vm)
+  const hasSkewedAuthPark =
+    (vm.claude?.temp_unschedulable_reason && !isQuotaParkReason(vm.claude.temp_unschedulable_reason)) ||
+    (vm.temp_unschedulable_reason && !isQuotaParkReason(vm.temp_unschedulable_reason)) ||
+    Boolean(vm.claude?.oauth_401_generation)
+  if (isQuotaParkReason(park.reason) && !hasSkewedAuthPark) return vm
   const had =
-    vm.claude.temp_unschedulable_until || vm.claude.temp_unschedulable_reason || vm.claude.oauth_401_generation
+    park.until ||
+    park.reason ||
+    vm.claude?.temp_unschedulable_until ||
+    vm.claude?.temp_unschedulable_reason ||
+    vm.temp_unschedulable_until ||
+    vm.temp_unschedulable_reason ||
+    vm.claude?.oauth_401_generation
   if (!had) return vm
-  vm.claude = stripCredentialSecrets({ ...vm.claude })
-  clearClaudeAuthCooldown(vm.claude)
+  if (vm.claude && typeof vm.claude === 'object') vm.claude = stripCredentialSecrets({ ...vm.claude })
+  clearClaudeAuthCooldown(vm)
   vm.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
   return vm
 }
 
-// The control plane lost track of the worker: the refresh may or may not have run.
+// The control plane lost track of the worker or slot projection failed after rotation.
 const WORKER_TRANSPORT_CODES =
-  /^(worker_output_invalid|worker_exec_failed|worker_timeout|worker_output_limit|credential_pull_failed)$/i
+  /^(worker_output_invalid|worker_exec_failed|worker_timeout|worker_output_limit|credential_pull_failed|credential_sync_failed)$/i
 
 /** Lost answers are retryable only when the worker's attempt journal guards the refresh token. */
 const unguardedTransportFailure = (result) =>
@@ -910,7 +1395,7 @@ export function classifyCredentialRefresh(result) {
   const status = Number(result?.status) || 0
   const blob = `${code} ${oauthCode} ${message}`.toLowerCase()
   if (
-    /invalid_grant|invalid_refresh_token|refresh_token_missing|refresh token not found|token has been revoked|oauth_revoked|oauth_no_refresh/.test(
+    /invalid_grant|invalid_refresh_token|refresh_token_missing|refresh token not found|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|oauth_no_refresh/.test(
       blob,
     )
   ) {
@@ -936,7 +1421,9 @@ export function refreshErrorCodeOf(result) {
   if (/invalid_grant/i.test(blob)) return 'invalid_grant'
   if (/invalid_refresh_token/i.test(blob)) return 'invalid_refresh_token'
   if (/refresh_token_missing|refresh token not found/i.test(blob)) return 'refresh_token_missing'
-  if (/token has been revoked|oauth_revoked/i.test(blob)) return 'oauth_revoked'
+  // Normalize OpenAI's revocation wording ("token_revoked" / "invalidated oauth token")
+  // onto the shared oauth_revoked code so every downstream reader keeps working.
+  if (/token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i.test(blob)) return 'oauth_revoked'
   return code || 'credential_refresh_failed'
 }
 

@@ -57,7 +57,7 @@ const ARCH_ALIASES = Object.freeze({ amd64: 'amd64', x86_64: 'amd64', x64: 'amd6
 const RELEASE_TAG_RE = /^v?(\d+\.\d+\.\d+)(?:-(amd64|x86_64|arm64|aarch64))?$/i
 
 /** Docker architecture name for uname / Node / Docker spellings; '' when unsupported. */
-export function normalizeArch(value) {
+function normalizeArch(value) {
   return (
     ARCH_ALIASES[
       String(value || '')
@@ -201,10 +201,6 @@ export function upgradeCommand(target) {
   return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade${flag}`
 }
 
-export function defaultUpgradeCommand() {
-  return upgradeCommand()
-}
-
 export function githubApiHeaders(accept = 'application/vnd.github+json') {
   const headers = {
     Accept: accept,
@@ -241,11 +237,11 @@ export async function fetchLatestRelease({
   cacheMs = DEFAULT_CACHE_MS,
 } = {}) {
   const ts = now()
-  if (releaseCache.value && ts - releaseCache.at < cacheMs) {
-    return { release: releaseCache.value, error: releaseCache.error, cached: true }
+  if (releaseCache.value && !releaseCache.error && ts - releaseCache.at < cacheMs) {
+    return { release: releaseCache.value, error: null, cached: true }
   }
   if (!fetchImpl) {
-    releaseCache.at = ts
+    releaseCache.at = 0
     releaseCache.error = 'fetch_unavailable'
     return { release: releaseCache.value, error: 'fetch_unavailable', cached: false }
   }
@@ -256,14 +252,14 @@ export async function fetchLatestRelease({
     })
     if (!res.ok) {
       const error = `github_http_${res.status}`
-      releaseCache.at = ts
+      releaseCache.at = 0
       releaseCache.error = error
       return { release: releaseCache.value, error, cached: false }
     }
     const release = publicRelease(await res.json())
     if (!release) {
       const error = 'github_empty'
-      releaseCache.at = ts
+      releaseCache.at = 0
       releaseCache.error = error
       return { release: releaseCache.value, error, cached: false }
     }
@@ -273,7 +269,7 @@ export async function fetchLatestRelease({
     return { release, error: null, cached: false }
   } catch (err) {
     const error = String(err?.message || err || 'github_unreachable')
-    releaseCache.at = ts
+    releaseCache.at = 0
     releaseCache.error = error
     return { release: releaseCache.value, error, cached: false }
   }
@@ -341,7 +337,7 @@ export function hostRoot(root) {
   return toHostPath(projectRoot(root), { projectRoot: projectRoot(root) })
 }
 
-export function canSpawnHostUpgrade({ dockerBin = which('docker'), sock = DOCKER_SOCK } = {}) {
+function canSpawnHostUpgrade({ dockerBin = which('docker'), sock = DOCKER_SOCK } = {}) {
   return Boolean(dockerBin && fs.existsSync(sock))
 }
 

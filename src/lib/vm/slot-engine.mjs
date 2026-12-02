@@ -9,18 +9,23 @@
  * persona_preset official|official_full|zero|official_303 on a VM overrides the global protocol;
  * empty inherits routing.compatibility.persona_preset.
  */
-import {
-  normalizePersonaPreset,
-  OFFICIAL_303_PRESET,
-  personaPresetFromLegacyMode,
-} from '../identity/persona-template.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { OFFICIAL_303_PRESET, parsePersonaPreset } from '../identity/persona-template.mjs'
+import { resolveGlobalUnifiedPreset } from '../identity/system-prompt-spec.mjs'
 import { isCodexVm } from './vm-kind.mjs'
+import { isCustomOsSlot, sharedClaudeGuestPath, sharedProfilesGuestDir } from './custom-os-runtime.mjs'
+import { slotHome } from './slot-identity.mjs'
 
 export const INFERENCE_ENGINES = Object.freeze(['rust'])
 export const SLOT_PERSONA_PRESETS = Object.freeze(['official', 'official_full', 'zero', OFFICIAL_303_PRESET])
 export const OFFICIAL_CC_INFERENCES = Object.freeze(['http', 'cli-hop'])
 export const KERNEL_DATAPLANES = Object.freeze(['wrap', 'cc', 'crag'])
 export const CRAG_KERNEL_VERSIONS = Object.freeze(['v2'])
+export const CRAG_SHM_PROFILES = Object.freeze(['co_located_256m', 'native_multisession'])
+export const CO_LOCATED_SHM_PROFILE = 'co_located_256m'
+export const NATIVE_MULTISESSION_PROFILE = 'native_multisession'
+export const DEFAULT_CRAG_SHM_PROFILE = NATIVE_MULTISESSION_PROFILE
 export const CONTAINER_CLI_NODE_BIN = '/home/kincli/.kin/cli-node'
 export const CONTAINER_CC_NODE_BIN = '/home/kincli/.kin/cc-node'
 // Image copies under /opt/kin stay for old containers. New commands and the
@@ -32,13 +37,184 @@ export const REMOTE_KERNEL_ENTRY = `${REMOTE_LIVE_DIR}/kin-kernel`
 export const REMOTE_CLI_NODE_BIN = `${REMOTE_LIVE_DIR}/cli-node`
 export const REMOTE_CC_NODE_BIN = `${REMOTE_LIVE_DIR}/cc-node`
 export const REMOTE_CRAG_ENTRY = `${REMOTE_LIVE_DIR}/crag-kernel`
-// The crag v2 entrypoint is version-locked: payload ships exactly this build
-// (share/crag/kernels/v2/<arch>/claude-code-<version>/claude), so the version is
-// known from the path and never has to be read back off the CLI.
+// Default fallback version when no verified CRAG manifest is present on disk.
+// Active slots resolve `officialClaude.path` & `officialClaude.version` from
+// their verified CRAG manifest.json so official Claude CLI upgrades require
+// zero hardcoded version bumps.
+export const CRAG_CLAUDE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/
+export const CRAG_CLAUDE_DIR_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
+export const CRAG_CLAUDE_PATH_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 export const CRAG_CLAUDE_VERSION = '2.1.321'
 export const REMOTE_CRAG_CLAUDE = `${REMOTE_LIVE_DIR}/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const LOCAL_CRAG_CLAUDE = `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const CONTAINER_CRAG_V2_CLAUDE = LOCAL_CRAG_CLAUDE
+
+export function isHeadlessBridgeCaps(caps) {
+  return Array.isArray(caps) && caps.includes('headless_claude_bridge_v1')
+}
+
+export function isNativeMultisessionCaps(caps) {
+  return Array.isArray(caps) && caps.includes('native_multisession_v51')
+}
+
+export function isSlotMachineProfileCaps(caps) {
+  return Array.isArray(caps) && caps.includes('slot_machine_profile_v1')
+}
+
+function parseCragSemverTuple(raw) {
+  const m = String(raw ?? '')
+    .trim()
+    .match(/^v?(\d+)\.(\d+)\.(\d+)/)
+  if (!m) return null
+  return [Number(m[1]), Number(m[2]), Number(m[3])]
+}
+
+/**
+ * Capability/version gate for `run/kernel.json` `machine_profile` & 3-OS
+ * `telemetry.identity` fields (protects `crag-v2 <= 5.0.0` kernels that may
+ * reject unknown keys or expect legacy `dmi_dir`).
+ */
+export function supportsSlotMachineProfileKernel({ manifest = null, capabilities = null, version = null } = {}) {
+  const caps = Array.isArray(capabilities)
+    ? capabilities
+    : Array.isArray(manifest?.capabilities)
+      ? manifest.capabilities
+      : null
+  if (isSlotMachineProfileCaps(caps)) return true
+  const rawVer =
+    version ??
+    manifest?.software_version ??
+    manifest?.version ??
+    manifest?.crag_version ??
+    manifest?.kernel_version ??
+    manifest?.release_version ??
+    ''
+  const tuple = parseCragSemverTuple(rawVer)
+  if (!tuple) return false
+  const [maj, min, pat] = tuple
+  return maj > 5 || (maj === 5 && (min > 0 || pat >= 2))
+}
+
+/**
+ * Native CRAG v3+ kernel where the official Claude CLI / Headless Bridge owns
+ * outbound beta & header assembly. Recognizes both legacy 3.1.24 TUI queue
+ * (`linux_tui_native_queue`) and Phase B Option 2A (`headless_claude_bridge_v1`).
+ */
+export function isNativeCragV3Plus(caps) {
+  return (
+    Array.isArray(caps) &&
+    caps.includes('generation_controls_v3') &&
+    (caps.includes('linux_tui_native_queue') || caps.includes('headless_claude_bridge_v1'))
+  )
+}
+
+/**
+ * Resolve the single official Claude CLI relative path (`claude-code-<semver>/claude`)
+ * and version from a CRAG v2 `manifest.json`.
+ * - Prefers `manifest.officialClaude.path` (strictly validated against semver regex
+ *   and matching `manifest.officialClaude.version` when present).
+ * - Falls back to scanning `manifest.sha256` keys for legacy manifests that omit
+ *   `officialClaude`, requiring exactly one `claude-code-<semver>/claude` member.
+ * Returns `null` when missing, malformed, or ambiguous.
+ */
+export function resolveManifestClaudePath(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null
+  const official = manifest.officialClaude
+  if (official != null) {
+    if (typeof official !== 'object' || Array.isArray(official)) return null
+    const rawPath = official.path
+    if (typeof rawPath !== 'string') return null
+    const match = CRAG_CLAUDE_PATH_RE.exec(rawPath)
+    if (!match) return null
+    const version = match[1]
+    if (official.version != null) {
+      if (typeof official.version !== 'string' || official.version !== version) return null
+    }
+    return { path: rawPath, dir: `claude-code-${version}`, version }
+  }
+  const shaMap = manifest.sha256
+  if (!shaMap || typeof shaMap !== 'object' || Array.isArray(shaMap)) return null
+  const matches = []
+  for (const rel of Object.keys(shaMap)) {
+    const match = CRAG_CLAUDE_PATH_RE.exec(rel)
+    if (match) matches.push({ path: rel, dir: `claude-code-${match[1]}`, version: match[1] })
+  }
+  return matches.length === 1 ? matches[0] : null
+}
+
+export function slotCliNodeBin(vm) {
+  return `${slotHome(vm)}/.kin/cli-node`
+}
+
+export function slotCcNodeBin(vm) {
+  return `${slotHome(vm)}/.kin/cc-node`
+}
+
+export function slotLocalCragClaude(vm, version = CRAG_CLAUDE_VERSION) {
+  return `${slotHome(vm)}/.kin/crag-v2/claude-code-${version}/claude`
+}
+
+export function cragClaudePathForHost(relPath, host = {}, vm = null) {
+  const base = host?.bakedKernel ? `${REMOTE_LIVE_DIR}/crag-v2` : `${slotHome(vm)}/.kin/crag-v2`
+  return `${base}/${relPath}`
+}
+
+function readManifestJsonFromDir(dir) {
+  if (!dir || typeof dir !== 'string') return null
+  try {
+    const file = path.join(dir, 'manifest.json')
+    const st = fs.lstatSync(file)
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024) return null
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Read the active CRAG v2 `manifest.json` for a slot (installed slot tree first,
+ * then `KIN_CRAG_V2_ROOT`, then active cached package pointer, then factory tree).
+ */
+export function activeCragManifestForSlot(projectRoot, vm = null, homeDir = '') {
+  const dirs = []
+  if (homeDir) dirs.push(path.join(homeDir, '.kin', 'crag-v2'))
+  else if (projectRoot && vm?.id) dirs.push(path.join(projectRoot, 'vms', String(vm.id), 'cli-home', '.kin', 'crag-v2'))
+  const envRoot = String(process.env.KIN_CRAG_V2_ROOT || '').trim()
+  if (envRoot) dirs.push(envRoot)
+  if (projectRoot) {
+    const archRaw = String(vm?.runtime?.arch || vm?.node_arch || vm?.arch || '')
+      .trim()
+      .toLowerCase()
+    const arch =
+      archRaw === 'arm64' || archRaw === 'aarch64'
+        ? 'arm64'
+        : archRaw === 'x64' || archRaw === 'x86_64' || archRaw === 'amd64'
+          ? 'amd64'
+          : process.arch === 'arm64'
+            ? 'arm64'
+            : 'amd64'
+    const base = path.join(projectRoot, 'share', 'crag', 'kernels', 'v2')
+    for (const candidateArch of arch === 'amd64' ? ['amd64'] : [arch, 'amd64']) {
+      try {
+        const ptr = path.join(base, `current-${candidateArch}.json`)
+        const st = fs.lstatSync(ptr)
+        if (st.isFile() && st.size <= 4096) {
+          const value = JSON.parse(fs.readFileSync(ptr, 'utf8'))
+          if (new RegExp(`^packages/${candidateArch}-[a-f0-9-]{36}$`).test(value?.package)) {
+            dirs.push(path.join(base, value.package))
+          }
+        }
+      } catch {}
+      dirs.push(path.join(base, candidateArch))
+    }
+  }
+  for (const dir of dirs) {
+    const manifest = readManifestJsonFromDir(dir)
+    if (manifest && resolveManifestClaudePath(manifest)) return manifest
+  }
+  return null
+}
 
 export const KERNEL_NATIVE_SLOT_COUNT = 20
 export const SESSION_SLOT_MIN = 1
@@ -95,24 +271,7 @@ export function normalizeInferenceEngine(value, { inherit = false } = {}) {
 }
 
 export function normalizeSlotPersonaPreset(value, { inherit = false } = {}) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
-    return inherit ? '' : null
-  }
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  )
-    return 'official'
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return OFFICIAL_303_PRESET
-  return inherit ? '' : null
+  return parsePersonaPreset(value, { fallback: inherit ? '' : null, allowCustom: false })
 }
 
 function optionalBool(value, fallback) {
@@ -146,6 +305,7 @@ export function normalizeInferenceConfig(raw = {}) {
     session_idle_ttl_seconds: normalizeSessionIdleTtlSeconds(raw.session_idle_ttl_seconds),
     dataplane: normalizeKernelDataplane(raw.dataplane),
     crag_kernel_version: normalizeCragKernelVersion(raw.crag_kernel_version) || 'v2',
+    shm_profile: normalizeCragShmProfile(raw.shm_profile) || DEFAULT_CRAG_SHM_PROFILE,
   }
 }
 
@@ -203,19 +363,179 @@ export function resolveCragKernelVersion(vm, routing = {}) {
   return 'v2'
 }
 
+export function normalizeCragShmProfile(value, { inherit = false } = {}) {
+  const raw = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replaceAll('-', '_')
+  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default' || raw === 'auto') {
+    return inherit ? '' : DEFAULT_CRAG_SHM_PROFILE
+  }
+  if (raw === 'co_located_256m' || raw === 'co_located') return CO_LOCATED_SHM_PROFILE
+  if (raw === 'native_multisession' || raw === 'multisession') return NATIVE_MULTISESSION_PROFILE
+  return null
+}
+
+export function parseCragShmProfilePatch(value) {
+  if (value == null || value === '') return { ok: true, value: '' }
+  const parsed = normalizeCragShmProfile(value, { inherit: true })
+  if (parsed == null) {
+    return { ok: false, error: 'shm_profile must be co_located_256m or native_multisession' }
+  }
+  if (!parsed) return { ok: true, value: '' }
+  return { ok: true, value: parsed }
+}
+
+function hasExplicitCragRuntimeSignal(vm, options) {
+  if (
+    isNativeMultisessionCaps(options?.capabilities) ||
+    isNativeMultisessionCaps(vm?.capabilities) ||
+    isNativeMultisessionCaps(vm?.runtime?.capabilities) ||
+    isNativeMultisessionCaps(vm?.workerStatus?.capabilities) ||
+    isNativeMultisessionCaps(vm?.worker_status?.capabilities) ||
+    isNativeMultisessionCaps(vm?.kernel_installation?.capabilities)
+  ) {
+    return true
+  }
+  return (
+    vm?.runtime?.transport === 'native_shm' ||
+    vm?.workerStatus?.transport === 'native_shm' ||
+    vm?.kernel_installation?.transport === 'native_shm' ||
+    vm?.runtime?.runtime_variant === 'crag-v2' ||
+    vm?.kernel_installation?.kernel === 'crag'
+  )
+}
+
+/**
+ * Resolve CRAG SHM profile for a slot. CRAG v2 slots default to
+ * `native_multisession` unless explicitly opted out to `co_located_256m`
+ * (`shm_profile: 'co_located_256m'` or `native_multisession: false`).
+ * Non-CRAG (`wrap`/`cc`) and Codex slots never activate `native_multisession`.
+ */
+export function resolveSlotShmProfile(vm = null, routing = {}, options = null) {
+  if (isCodexVm(vm)) return null
+  const explicitPlane =
+    normalizeKernelDataplane(vm?.dataplane, { inherit: true }) ||
+    normalizeKernelDataplane(routing?.inference?.dataplane, { inherit: true })
+  if (explicitPlane && explicitPlane !== 'crag') return CO_LOCATED_SHM_PROFILE
+  if (options) {
+    if (options.nativeMultisession === false || options.native_multisession === false) {
+      return CO_LOCATED_SHM_PROFILE
+    }
+    const optProfile = normalizeCragShmProfile(options.shmProfile ?? options.shm_profile, { inherit: true })
+    if (optProfile) return optProfile
+    if (options.nativeMultisession === true || options.native_multisession === true) {
+      return NATIVE_MULTISESSION_PROFILE
+    }
+  }
+  const explicitDisable =
+    vm?.native_multisession === false ||
+    vm?.policy?.native_multisession === false ||
+    vm?.policy?.nativeMultisession === false ||
+    vm?.runtime?.native_multisession === false
+  if (explicitDisable) return CO_LOCATED_SHM_PROFILE
+
+  for (const candidate of [
+    vm?.shm_profile,
+    vm?.policy?.shm_profile,
+    vm?.policy?.shmProfile,
+    vm?.runtime?.shm_profile,
+  ]) {
+    const parsed = normalizeCragShmProfile(candidate, { inherit: true })
+    if (parsed) return parsed
+  }
+  if (
+    vm?.native_multisession === true ||
+    vm?.policy?.native_multisession === true ||
+    vm?.policy?.nativeMultisession === true ||
+    vm?.runtime?.native_multisession === true
+  ) {
+    return NATIVE_MULTISESSION_PROFILE
+  }
+  const fromRouting = normalizeCragShmProfile(routing?.inference?.shm_profile, { inherit: true })
+  if (fromRouting === CO_LOCATED_SHM_PROFILE) return CO_LOCATED_SHM_PROFILE
+  const isCragSlot = explicitPlane === 'crag' || hasExplicitCragRuntimeSignal(vm, options)
+  if (fromRouting && isCragSlot) return fromRouting
+  return isCragSlot ? DEFAULT_CRAG_SHM_PROFILE : CO_LOCATED_SHM_PROFILE
+}
+
+export function isNativeMultisessionSlot(vm = null, routing = {}, options = null) {
+  return resolveSlotShmProfile(vm, routing, options) === NATIVE_MULTISESSION_PROFILE
+}
+
 /** Resolve the CLI that serves inference for this kernel; native OAuth is independent. */
 export function resolveSlotClaude(vm, routing = {}, host = {}) {
   const dataplane = resolveKernelDataplane(vm, routing)
   const native = dataplane === 'crag' && resolveCragKernelVersion(vm, routing) === 'v2'
   if (native) {
+    const manifest =
+      host?.manifest ||
+      vm?.kernel_installation?.manifest ||
+      readManifestJsonFromDir(host?.cragRoot) ||
+      (host?.homeDir ? readManifestJsonFromDir(path.join(host.homeDir, '.kin', 'crag-v2')) : null)
+    const fromManifest = resolveManifestClaudePath(manifest)
+    const relPath = fromManifest?.path || `claude-code-${CRAG_CLAUDE_VERSION}/claude`
+    const version = fromManifest?.version || CRAG_CLAUDE_VERSION
+    const caps =
+      host?.capabilities ||
+      manifest?.capabilities ||
+      vm?.workerStatus?.capabilities ||
+      vm?.worker_status?.capabilities ||
+      vm?.runtime?.capabilities ||
+      vm?.kernel_installation?.capabilities ||
+      []
+    const headlessBridge = isHeadlessBridgeCaps(caps)
+    const customOs = isCustomOsSlot(vm, host)
+    const unbundled = manifest?.officialClaude?.bundled === false
+    const resolvedBin = cragClaudePathForHost(relPath, host, vm)
+    if (headlessBridge) {
+      if (customOs) {
+        const wireProfileReadonlyDir =
+          String(host?.wireProfileReadonlyDir || '').trim() || sharedProfilesGuestDir(host?.storeGuestDir)
+        const explicitSharedBin = String(host?.sharedClaudeBin || '').trim()
+        const useSharedBin = unbundled || Boolean(explicitSharedBin)
+        const sharedBin = useSharedBin ? explicitSharedBin || sharedClaudeGuestPath(version, host?.storeGuestDir) : ''
+        return {
+          bin: sharedBin,
+          resolvedBin: useSharedBin ? sharedBin : resolvedBin,
+          relativePath: relPath,
+          native: true,
+          version,
+          headlessBridge: true,
+          customOs: true,
+          sharedStore: useSharedBin,
+          bundledClaude: !unbundled,
+          wireProfileReadonlyDir,
+        }
+      }
+      return {
+        bin: '',
+        resolvedBin,
+        relativePath: relPath,
+        native: true,
+        version,
+        headlessBridge: true,
+      }
+    }
+    if (customOs && unbundled) {
+      const sharedBin =
+        String(host?.sharedClaudeBin || '').trim() || sharedClaudeGuestPath(version, host?.storeGuestDir)
+      return {
+        bin: sharedBin,
+        native: true,
+        version,
+        sharedStore: true,
+        bundledClaude: false,
+      }
+    }
     return {
-      bin: host.bakedKernel ? REMOTE_CRAG_CLAUDE : LOCAL_CRAG_CLAUDE,
+      bin: resolvedBin,
       native: true,
-      version: CRAG_CLAUDE_VERSION,
+      version,
     }
   }
   return {
-    bin: dataplane === 'wrap' ? host.bins?.cli || CONTAINER_CLI_NODE_BIN : host.bins?.cc || CONTAINER_CC_NODE_BIN,
+    bin: dataplane === 'wrap' ? host.bins?.cli || slotCliNodeBin(vm) : host.bins?.cc || slotCcNodeBin(vm),
     native: false,
   }
 }
@@ -278,32 +598,23 @@ export function parseOfficialCcInferencePatch(value) {
 }
 
 export function resolveSlotPersonaPreset(vm, routing = {}) {
-  const compat = routing?.compatibility || {}
-  // Official-only deployments keep the caller's genuine Claude Code wire body.
-  // The kernel must not append the full official prompt on top of it; `zero`
-  // is the only kernel layout that still keeps the caller system block.
-  if (compat.official_cc_passthrough === true) return 'zero'
   const fromVm = normalizeSlotPersonaPreset(vm?.persona_preset, { inherit: true })
   if (fromVm) return fromVm
-  if (compat.persona_preset != null && String(compat.persona_preset).trim() !== '') {
-    return normalizePersonaPreset(compat.persona_preset)
-  }
-  return personaPresetFromLegacyMode(compat.persona_inject)
+  return resolveGlobalUnifiedPreset(routing)
 }
 
 export function personaModeFromPreset(preset) {
   if (preset === 'zero') return 'zero'
   if (preset === 'official') return 'official_prompt'
   if (preset === 'official_full') return 'official_full'
-  if (preset === OFFICIAL_303_PRESET) return OFFICIAL_303_PRESET
+  if (preset === 'custom') return 'custom'
+  if (preset === OFFICIAL_303_PRESET) return 'official_full'
   return null
 }
 
-/** zero stays zero. Other presets stay identity; the CLI preserves a 303-shaped system there. */
+/** Unified CLI system_layout matches resolved persona_preset (`official | official_full | zero | custom`). */
 export function resolveCliSystemLayout(vm, routing = {}) {
-  const preset = resolveSlotPersonaPreset(vm, routing)
-  if (preset === 'zero') return 'zero'
-  return 'identity'
+  return resolveSlotPersonaPreset(vm, routing)
 }
 
 /** Explicit hop mode when the VM overrides global protocol. Null = inherit. */
@@ -346,8 +657,12 @@ export function parseSlotEnginePolicyPatch(body = {}) {
   const hasPersona = Object.prototype.hasOwnProperty.call(body, 'persona_preset')
   const hasDataplane = Object.prototype.hasOwnProperty.call(body, 'dataplane')
   const hasCragVersion = Object.prototype.hasOwnProperty.call(body, 'crag_kernel_version')
-  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion) {
-    return { ok: false, error: 'inference_engine, persona_preset, dataplane or crag_kernel_version required' }
+  const hasShmProfile = Object.prototype.hasOwnProperty.call(body, 'shm_profile')
+  if (!hasEngine && !hasPersona && !hasDataplane && !hasCragVersion && !hasShmProfile) {
+    return {
+      ok: false,
+      error: 'inference_engine, persona_preset, dataplane, crag_kernel_version or shm_profile required',
+    }
   }
   const patch = {}
   if (hasEngine) {
@@ -369,6 +684,11 @@ export function parseSlotEnginePolicyPatch(body = {}) {
     const parsed = parseCragKernelVersionPatch(body.crag_kernel_version)
     if (!parsed.ok) return parsed
     patch.crag_kernel_version = parsed.value
+  }
+  if (hasShmProfile) {
+    const parsed = parseCragShmProfilePatch(body.shm_profile)
+    if (!parsed.ok) return parsed
+    patch.shm_profile = parsed.value
   }
   return { ok: true, patch }
 }
@@ -443,6 +763,11 @@ export function validateInferenceRoutingPatch(body = {}) {
     const parsed = parseCragKernelVersionPatch(body.inference.crag_kernel_version)
     if (!parsed.ok) errors.push(parsed.error)
     else if (!parsed.value) errors.push('inference.crag_kernel_version 必须是 v2')
+  }
+  if (Object.prototype.hasOwnProperty.call(body.inference, 'shm_profile')) {
+    const parsed = parseCragShmProfilePatch(body.inference.shm_profile)
+    if (!parsed.ok) errors.push(parsed.error)
+    else if (!parsed.value) errors.push('inference.shm_profile 必须是 co_located_256m 或 native_multisession')
   }
   return errors
 }

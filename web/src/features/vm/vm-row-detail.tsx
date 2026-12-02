@@ -4,6 +4,7 @@ import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
   fmtHealthPct,
@@ -12,6 +13,7 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
+import { slotRawEmail } from '@/lib/vm-kind'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -20,9 +22,19 @@ import {
   vmWeekOutcome,
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
+import {
+  classifyGeoSource,
+  formatGeminiGeoLocation,
+  formatGeminiPlatform,
+  shortFingerprintValue,
+} from '@/features/import/gemini-identity-section'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
-import { VmQuotaActions, WindowBar } from './usage-windows'
+import {
+  ClaudeQuotaObservations,
+  VmQuotaActions,
+  WindowBar,
+} from './usage-windows'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -91,7 +103,7 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 
 function HealthCard({ vm }: { vm: Vm }) {
   const [range, setRange] = useState<VmHealthRange>('24h')
-  const q = useQuery(vmHealthQueryOptions(vm.id, range))
+  const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
   const slots = range === '7d' ? 84 : 48
   const slotMin = q.data?.slot_min ?? (range === '7d' ? 120 : 30)
   const s = healthSummary(q.data?.buckets ?? null, slots)
@@ -211,95 +223,139 @@ function HealthCard({ vm }: { vm: Vm }) {
 
 function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
   const hasToken = Boolean(vm.has_token)
+  const windows = vmWindows(vm)
+  const geminiGroups =
+    vm.gemini?.auth_method === 'oauth'
+      ? (vm.gemini.account?.quota_groups ?? [])
+      : []
   return (
     <section className={CARD} aria-label='用量窗口明细'>
       <div className={CARD_HEAD}>
         <span>用量窗口</span>
         <span className={CARD_NOTE}>
-          竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%
+          {vm.gemini?.auth_method === 'api_key'
+            ? 'API Key 按量计费'
+            : '竖线 = 时间进度 · 节奏 = 用量% ÷ 时间%'}
         </span>
       </div>
-      <div className='grid gap-3'>
-        {vmWindows(vm).map((w) => {
-          const t = windowTiming(w, now)
-          const full = w.pct != null && w.pct >= 100
-          return (
-            <div key={w.key}>
-              <div className='flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground'>
-                <span>
-                  <b className='text-foreground'>{w.label}</b>{' '}
-                  {w.note ? (
-                    <span className='text-[color:var(--status-warn)]'>
-                      {w.note}
-                    </span>
-                  ) : (
-                    <b
-                      className={cn(
-                        'font-mono tabular-nums',
-                        w.pct == null
-                          ? 'text-[color:var(--text-tertiary)]'
-                          : riskFg(w.pct)
-                      )}
-                    >
-                      {w.pct == null ? '未探测' : `${w.pct.toFixed(0)}%`}
-                    </b>
-                  )}
-                </span>
-                <span>
-                  {full && hasToken ? (
-                    <span className='text-[color:var(--status-bad)]'>
-                      已满 · {resetCountdown(w.reset, now)}后恢复
-                    </span>
-                  ) : (
-                    <>
-                      {t.pace != null ? (
-                        <>
-                          节奏{' '}
-                          <b
-                            className={cn(
-                              'font-mono tabular-nums',
-                              t.pace >= 1.15 &&
-                                'text-[color:var(--status-warn)]'
-                            )}
-                          >
-                            {t.pace.toFixed(2)}×
-                          </b>
-                        </>
-                      ) : null}
-                      {t.fullInMs != null ? (
-                        <span className='text-[color:var(--status-warn)]'>
-                          {' '}
-                          · 约 {fmtDur(t.fullInMs)} 用满
-                        </span>
-                      ) : null}
-                    </>
-                  )}
-                </span>
+      {vm.gemini?.auth_method === 'api_key' ? (
+        <p className='text-xs text-muted-foreground'>
+          Gemini API Key 不提供 Antigravity
+          订阅额度窗口，费用与请求统计见右侧成本卡。
+        </p>
+      ) : (
+        <div className='grid gap-3'>
+          {windows.map((w) => {
+            const t = windowTiming(w, now)
+            const full = w.pct != null && w.pct >= 100
+            return (
+              <div key={w.key}>
+                <div className='flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground'>
+                  <span>
+                    <b className='text-foreground'>{w.label}</b>{' '}
+                    {w.note ? (
+                      <span className='text-[color:var(--status-warn)]'>
+                        {w.note}
+                      </span>
+                    ) : (
+                      <b
+                        className={cn(
+                          'font-mono tabular-nums',
+                          w.pct == null
+                            ? 'text-[color:var(--text-tertiary)]'
+                            : riskFg(w.pct)
+                        )}
+                      >
+                        {w.pct == null ? '未探测' : `${w.pct.toFixed(0)}%`}
+                      </b>
+                    )}
+                  </span>
+                  <span>
+                    {full && hasToken ? (
+                      <span className='text-[color:var(--status-bad)]'>
+                        已满 · {resetCountdown(w.reset, now)}后恢复
+                      </span>
+                    ) : (
+                      <>
+                        {t.pace != null ? (
+                          <>
+                            节奏{' '}
+                            <b
+                              className={cn(
+                                'font-mono tabular-nums',
+                                t.pace >= 1.15 &&
+                                  'text-[color:var(--status-warn)]'
+                              )}
+                            >
+                              {t.pace.toFixed(2)}×
+                            </b>
+                          </>
+                        ) : null}
+                        {t.fullInMs != null ? (
+                          <span className='text-[color:var(--status-warn)]'>
+                            {' '}
+                            · 约 {fmtDur(t.fullInMs)} 用满
+                          </span>
+                        ) : null}
+                      </>
+                    )}
+                  </span>
+                </div>
+                {w.note ? null : (
+                  <>
+                    <div className='my-1.5'>
+                      <WindowBar w={w} timing={t} size='md' />
+                    </div>
+                    <div className='flex justify-between gap-2 font-mono text-[10.5px] text-muted-foreground tabular-nums'>
+                      <span>{fmtClock(t.startMs)}</span>
+                      <span>
+                        时间已过{' '}
+                        {t.elapsedPct == null
+                          ? '—'
+                          : `${t.elapsedPct.toFixed(0)}%`}
+                      </span>
+                      <span>
+                        {t.resetMs ? `${fmtClock(t.resetMs)} 重置` : '—'}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
-              {w.note ? null : (
-                <>
-                  <div className='my-1.5'>
-                    <WindowBar w={w} timing={t} size='md' />
-                  </div>
-                  <div className='flex justify-between gap-2 font-mono text-[10.5px] text-muted-foreground tabular-nums'>
-                    <span>{fmtClock(t.startMs)}</span>
-                    <span>
-                      时间已过{' '}
-                      {t.elapsedPct == null
-                        ? '—'
-                        : `${t.elapsedPct.toFixed(0)}%`}
+            )
+          })}
+          {geminiGroups.length > 1 ? (
+            <div className='border-t pt-2 text-[11px] text-muted-foreground'>
+              <div className='mb-1 font-medium'>共享额度分组明细</div>
+              <div className='space-y-1'>
+                {geminiGroups.map((group) => (
+                  <div
+                    key={group.windows[0]?.id ?? group.name}
+                    className='flex flex-wrap items-baseline justify-between gap-2'
+                  >
+                    <span className='truncate text-foreground'>
+                      {group.name}
                     </span>
-                    <span>
-                      {t.resetMs ? `${fmtClock(t.resetMs)} 重置` : '—'}
+                    <span className='font-mono tabular-nums'>
+                      {group.windows
+                        .map((win) => {
+                          const label = win.period === '5h' ? '5H' : '7D'
+                          const used =
+                            win.remaining_fraction == null
+                              ? '未探测'
+                              : `${Math.round((1 - win.remaining_fraction) * 100)}%`
+                          return `${label} ${used}`
+                        })
+                        .join(' · ')}
                     </span>
                   </div>
-                </>
-              )}
+                ))}
+              </div>
             </div>
-          )
-        })}
-      </div>
+          ) : null}
+        </div>
+      )}
       <div className='mt-3 border-t pt-2.5'>
+        <ClaudeQuotaObservations vm={vm} now={now} />
         <VmQuotaActions vm={vm} now={now} />
       </div>
     </section>
@@ -420,7 +476,269 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+const DETAIL_VAL =
+  'mt-0.5 block truncate font-mono text-xs font-medium text-foreground tabular-nums'
+
+function geminiTelemetrySummary(env: NonNullable<Vm['gemini']>) {
+  const effective =
+    typeof env.effective_telemetry_enabled === 'boolean'
+      ? env.effective_telemetry_enabled
+      : null
+  const overrideLabel =
+    env.telemetry_enabled === true
+      ? '手动开启'
+      : env.telemetry_enabled === false
+        ? '手动关闭'
+        : '跟随全局'
+  const stateLabel =
+    effective === true ? '开' : effective === false ? '关' : '未上报'
+  return { effective, overrideLabel, stateLabel }
+}
+
+function GeminiComputerProfileSection({ vm }: { vm: Vm }) {
+  const env = vm.gemini
+  if (!env) return null
+  const profile = env.computer_profile ?? null
+  const device = profile?.device ?? null
+  const egress = profile?.egress ?? null
+  const geo = egress?.geo ?? null
+  const accountProfile = profile?.account ?? null
+  const telemetry = geminiTelemetrySummary(env)
+
+  const platformLabel = profile
+    ? `${formatGeminiPlatform(profile.platform)}${
+        typeof profile.fingerprint_rev === 'number'
+          ? ` · v${profile.fingerprint_rev}`
+          : ''
+      }`
+    : null
+
+  const requestIp = String(egress?.request_ip_address || '').trim()
+  const boundIp = String(egress?.bound_ip || '').trim()
+  const primaryIp =
+    requestIp || boundIp || String(vm.proxy?.geo?.ip || '').trim()
+  const diffBoundIp =
+    boundIp && primaryIp && boundIp !== primaryIp ? boundIp : null
+
+  const geoText = formatGeminiGeoLocation(geo)
+  const geoSource =
+    classifyGeoSource(geo?.source) ??
+    (geo && (geo.city || geo.region || geo.country || geo.iso3166)
+      ? ({ kind: 'measured', label: '实测' } as const)
+      : null)
+  const timezone = String(geo?.timezone || device?.timezone || '').trim() || '—'
+
+  const principalEmail =
+    String(accountProfile?.principal_email || '').trim() ||
+    slotRawEmail(vm) ||
+    '—'
+  const oauthClientId = String(accountProfile?.oauth_client_id || '').trim()
+  const oauthClientShort = oauthClientId
+    ? shortFingerprintValue(oauthClientId, 8, 6)
+    : '—'
+  const tosLabel =
+    accountProfile?.tos_accepted === true
+      ? '已接受'
+      : accountProfile?.tos_accepted === false
+        ? '未接受'
+        : '未上报'
+
+  const installationId = String(device?.installation_id || '').trim()
+  const deviceFingerprint = String(device?.device_fingerprint || '').trim()
+
+  return (
+    <section
+      className={cn(CARD, 'mt-3')}
+      aria-label='原生电脑画像与 Clearcut 遥测'
+    >
+      <div className={CARD_HEAD}>
+        <span className='flex flex-wrap items-center gap-2'>
+          <span>原生电脑画像与遥测</span>
+          {platformLabel ? (
+            <span className='rounded-[3px] border border-border/60 bg-muted/50 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground'>
+              {platformLabel}
+            </span>
+          ) : null}
+          <span
+            className={cn(
+              'rounded-[3px] px-1.5 py-0.5 text-[10.5px] font-medium',
+              telemetry.effective === true
+                ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+                : telemetry.effective === false
+                  ? 'bg-muted text-muted-foreground'
+                  : 'border border-dashed border-border/70 text-[color:var(--text-tertiary)]'
+            )}
+          >
+            遥测{telemetry.stateLabel}
+          </span>
+        </span>
+        <span className={CARD_NOTE}>
+          Clearcut 策略：{telemetry.overrideLabel}
+        </span>
+      </div>
+
+      {!profile ? (
+        <div className='space-y-2'>
+          <p className='text-xs text-muted-foreground'>
+            尚未生成原生电脑画像（可在导入页重置硬件指纹生成）
+          </p>
+          <dl className='grid gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-3'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Clearcut 遥测</dt>
+              <dd className={DETAIL_VAL}>
+                {telemetry.stateLabel}（{telemetry.overrideLabel}）
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主账号邮箱</dt>
+              <dd className={DETAIL_VAL} title={principalEmail}>
+                {principalEmail}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      ) : (
+        <div className='space-y-2.5'>
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-6'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>平台与指纹版本</dt>
+              <dd className={DETAIL_VAL}>{platformLabel}</dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主机名</dt>
+              <dd className={DETAIL_VAL} title={device?.hostname || undefined}>
+                {device?.hostname || '—'}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>MAC 地址</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={device?.mac_address || undefined}
+              >
+                {device?.mac_address || '—'}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Installation ID</dt>
+              <dd className={DETAIL_VAL} title={installationId || undefined}>
+                {shortFingerprintValue(installationId)}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>设备指纹</dt>
+              <dd className={DETAIL_VAL} title={deviceFingerprint || undefined}>
+                {shortFingerprintValue(deviceFingerprint)}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>机型画像</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={device?.source_profile || undefined}
+              >
+                {device?.source_profile || '—'}
+              </dd>
+            </div>
+          </dl>
+
+          <dl className='grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-3'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>出口 IP</dt>
+              <dd className={DETAIL_VAL} title={primaryIp || undefined}>
+                {primaryIp || '—'}
+                {diffBoundIp ? (
+                  <span className='ml-1.5 font-sans text-[11px] font-normal text-muted-foreground'>
+                    绑定 {diffBoundIp}
+                  </span>
+                ) : null}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className='flex items-center gap-1.5 text-[11px] text-muted-foreground'>
+                <span>地理地址</span>
+                {geoSource ? (
+                  <span
+                    className={cn(
+                      'rounded-[3px] px-1 text-[10px] leading-[1.4] font-medium',
+                      geoSource.kind === 'measured'
+                        ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+                        : geoSource.kind === 'explicit'
+                          ? 'bg-muted text-foreground'
+                          : 'border border-dashed border-border/70 text-muted-foreground'
+                    )}
+                  >
+                    {geoSource.label}
+                  </span>
+                ) : null}
+              </dt>
+              <dd
+                className='mt-0.5 block truncate text-xs font-medium text-foreground'
+                title={geoText}
+              >
+                {geoText}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>时区</dt>
+              <dd className={DETAIL_VAL} title={timezone}>
+                {timezone}
+              </dd>
+            </div>
+          </dl>
+
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-4'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Clearcut 遥测</dt>
+              <dd className='mt-0.5 block truncate text-xs font-medium text-foreground'>
+                <span
+                  className={cn(
+                    telemetry.effective === true
+                      ? 'text-[color:var(--status-ok)]'
+                      : telemetry.effective === false
+                        ? 'text-muted-foreground'
+                        : 'text-[color:var(--text-tertiary)]'
+                  )}
+                >
+                  {telemetry.stateLabel}
+                </span>
+                <span className='ml-1 text-[11px] font-normal text-muted-foreground'>
+                  · {telemetry.overrideLabel}
+                </span>
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主账号邮箱</dt>
+              <dd
+                className='mt-0.5 block truncate text-xs font-medium text-foreground'
+                title={principalEmail}
+              >
+                {principalEmail}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>OAuth Client ID</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={oauthClientId ? '已脱敏 OAuth Client ID' : undefined}
+              >
+                {oauthClientShort}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>ToS 状态</dt>
+              <dd className='mt-0.5 block truncate text-xs font-medium text-foreground'>
+                {tosLabel}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** 列表行展开区：请求健康 / 用量窗口 / 成本（Gemini 附原生电脑画像与遥测）。 */
 export function VmRowDetail({
   vm,
   accounts,
@@ -441,7 +759,20 @@ export function VmRowDetail({
       aria-label={`${vm.id} 明细`}
       className='border-b border-border/40 bg-muted/40 py-3 pr-4 pl-12'
     >
-      <div className='mb-2 flex justify-end'>
+      <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
+        {vm.gemini ? (
+          <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
+            <span>{slotRawEmail(vm) || '未提供邮箱'}</span>
+            <span>{geminiPlanLabel(vm.gemini.account) || 'Gemini'}</span>
+            <span>
+              {vm.gemini.models_discovered
+                ? `已发现 ${vm.gemini.models.length} 个模型`
+                : '尚未拉取模型'}
+            </span>
+          </div>
+        ) : (
+          <span />
+        )}
         <Button
           type='button'
           variant='link'
@@ -457,6 +788,7 @@ export function VmRowDetail({
         <WindowsCard vm={vm} now={now} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
+      {vm.gemini ? <GeminiComputerProfileSection vm={vm} /> : null}
     </div>
   )
 }

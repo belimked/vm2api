@@ -3,10 +3,159 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
-beforeEach(() => resetOpenAIAccountRuntime())
+const rejectedToolSchema = {
+  ok: false,
+  status: 400,
+  committed: false,
+  body: {
+    error: {
+      code: 'invalid_json_schema',
+      message:
+        "Invalid schema for 'tools[0].parameters': Unsatisfiable schema: required property 'id' is unsatisfiable.",
+    },
+  },
+}
+
+const toolParameters = {
+  type: 'object',
+  properties: { id: { $ref: '#/$defs/id' } },
+  required: ['id'],
+  $defs: { id: { type: 'string' } },
+}
+
+test('Codex schema recovery retries the same session once with the full tool set', async (t) => {
+  const tools = [
+    { type: 'function', function: { name: 'nested', parameters: toolParameters } },
+    { type: 'function', name: 'flat', parameters: toolParameters },
+    { type: 'function', name: 'explicit', parameters: toolParameters, strict: true },
+    { type: 'web_search' },
+  ]
+  const seen = []
+  const fx = fixture(t, {
+    body: { tools },
+    hop: async ({ body, exec, envelope, onEvent }) => {
+      seen.push({ body, slot: exec.vmId, session: envelope.session.session_id })
+      assert.equal(envelope.body, body)
+      if (seen.length === 1) return rejectedToolSchema
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+  })
+  fx.args.captureOutbound = true
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].slot, seen[1].slot)
+  assert.equal(seen[0].session, seen[1].session)
+  assert.deepEqual(seen[0].body.tools, tools)
+  assert.deepEqual(seen[1].body, {
+    ...seen[0].body,
+    tools: [
+      { type: 'function', ...tools[0].function, strict: false },
+      { ...tools[1], strict: false },
+      tools[2],
+      tools[3],
+    ],
+  })
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.equal(fx.args.logBag.outbound_body, seen[1].body)
+  assert.equal(fx.args.logBag.codex_failed_over, undefined)
+})
+
+test('Codex schema recovery returns the upstream error after one compatibility attempt', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    body: { tools: [{ type: 'function', name: 'implicit', parameters: toolParameters }] },
+    hop: async () => {
+      hops += 1
+      return rejectedToolSchema
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(hops, 2)
+  assert.equal(fx.res.statusCode, 400)
+  assert.deepEqual(fx.res.body, rejectedToolSchema.body)
+})
+
+test('Codex failover counts the schema recovery attempt', async (t) => {
+  const slots = []
+  const fx = fixture(t, {
+    body: { tools: [{ type: 'function', name: 'implicit', parameters: toolParameters }] },
+    hop: async ({ body, exec }) => {
+      slots.push(exec.vmId)
+      if (slots.length === 1) return rejectedToolSchema
+      assert.equal(body.tools[0].strict, false)
+      if (slots.length === 2) {
+        return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+      }
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(slots.length, 3)
+  assert.equal(slots[0], slots[1])
+  assert.notEqual(slots[1], slots[2])
+  assert.equal(fx.args.logBag.attempt_count, 3)
+})
+
+test('Codex Responses accepts a messages body while preserving explicit tool strictness', async (t) => {
+  const tools = [
+    { type: 'function', function: { name: 'implicit', parameters: toolParameters } },
+    { type: 'function', function: { name: 'strict', parameters: toolParameters, strict: true } },
+    { type: 'function', name: 'non_strict', parameters: toolParameters, strict: false },
+  ]
+  const sent = []
+  const fx = fixture(t, {
+    body: { input: undefined, messages: [{ role: 'user', content: 'hello' }], tools },
+    hop: async ({ body }) => {
+      sent.push(body)
+      return sent.length === 1 ? rejectedToolSchema : { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(
+    sent.map((body) => body.tools.map((tool) => tool.strict)),
+    [
+      [undefined, true, false],
+      [false, true, false],
+    ],
+  )
+  assert.deepEqual(sent[1].input, sent[0].input)
+  assert.ok(sent[1].tools.every((tool) => tool.parameters === toolParameters))
+})
+
+for (const boundary of ['explicit strict', 'event', 'committed', 'attempt budget']) {
+  test(`Codex schema recovery skips retry with ${boundary}`, async (t) => {
+    let hops = 0
+    const fx = fixture(t, {
+      body: {
+        stream: true,
+        tools: [
+          {
+            type: 'function',
+            name: 'tool',
+            parameters: toolParameters,
+            ...(boundary === 'explicit strict' && { strict: true }),
+          },
+        ],
+      },
+      hop: async ({ onEvent }) => {
+        hops += 1
+        if (boundary === 'event') await onEvent('data: {"type":"response.created"}\n\n')
+        return { ...rejectedToolSchema, committed: boundary === 'committed' }
+      },
+    })
+    if (boundary === 'attempt budget') fx.args.routing.failover = { max_total_attempts: 1 }
+    await handleCodexProtocol(fx.args)
+    assert.equal(hops, 1)
+  })
+}
 
 const response = {
   id: 'resp_test',
@@ -17,7 +166,7 @@ const response = {
   usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
 }
 
-function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop } = {}) {
+function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop, refresh, fetchImpl } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-relay-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   for (const id of ['gpt-a', 'gpt-b']) {
@@ -51,6 +200,30 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     },
     end() {},
   }
+  let leaseSeq = 0
+  const acquired = []
+  const slotIds = ['gpt-a', 'gpt-b']
+  const mockSchedulerRuntime = {
+    async acquireNode(params) {
+      acquired.push(params)
+      const excluded = new Set(params.excludeNodes || [])
+      const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
+      if (!picked) {
+        throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No codex slot available' })
+      }
+      return {
+        lease_id: `codex-lease-${++leaseSeq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_codex__',
+        selected_node: { node_type: 'codex_vm', node_id: picked, node_key: `codex_vm:${picked}` },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
   const args = {
     req: { headers, apiKeyKind: 'user' },
     res,
@@ -69,9 +242,15 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     },
     projectRoot: root,
     routing: {},
+    schedulerRuntime: mockSchedulerRuntime,
     ops: {
       writeCodexKernelConfig() {},
-      ensureCodexKernel: async () => ({ ok: true }),
+      ensureCodexKernel: async (exec, opts) => {
+        assert.equal(ownsCodexKernelInFlight(exec.vmId, opts?.requestLease), true)
+        return { ok: true }
+      },
+      ...(refresh ? { refreshCodexAccessToken: refresh } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {
@@ -80,7 +259,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 for (const [name, body, headers, streamed] of [
@@ -218,7 +431,10 @@ for (const [code, status, committed, expectedHops] of [
     if (expectedHops === 2) {
       assert.notEqual(seen[0], seen[1])
       assert.equal(fx.res.statusCode, 200)
-    } else assert.equal(fx.res.statusCode, status)
+    } else {
+      assert.equal(fx.res.statusCode, status === 503 ? 429 : status)
+      if (status === 503) assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+    }
   })
 }
 
@@ -233,8 +449,10 @@ test('busy failover respects the attempt budget and preserves the last error', a
   fx.args.routing = { failover: { max_total_attempts: 1 } }
   await handleCodexProtocol(fx.args)
   assert.equal(hops, 1)
-  assert.equal(fx.res.statusCode, 503)
+  assert.equal(fx.res.statusCode, 429)
   assert.equal(fx.res.body.error.code, 'no_capacity')
+  assert.equal(fx.res.body.error.message, '负载过高稍后重试')
+  assert.equal(fx.args.logBag.error_code, 'no_capacity')
 })
 
 for (const [name, cfg, routing, expected] of [
@@ -271,3 +489,272 @@ for (const [name, cfg, routing, expected] of [
     assert.equal(fx.res.statusCode, 200)
   })
 }
+
+test('upstream_sent=unknown halts both same-account retry and cross-slot failover', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    body: { stream: false },
+    hop: async () => {
+      hops++
+      return {
+        ok: false,
+        status: 502,
+        committed: false,
+        transportError: true,
+        upstreamSent: 'unknown',
+        hopRequestId: 'kreq-unknown-1',
+        turnTiming: { transport: 'http', setup_ms: 3 },
+        body: { error: { type: 'api_error', code: 'upstream_transport', message: 'broken pipe' } },
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(hops, 1)
+  assert.equal(fx.args.logBag.attempt_count, 1)
+  assert.equal(fx.res.statusCode, 502)
+  assert.equal(fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.length, 1)
+  assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
+})
+
+test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
+  let captured = null
+  const readyPayloads = []
+  const fx = fixture(t, {
+    body: { stream: true },
+    hop: async (args) => {
+      captured = args
+      args.onInterruptReady?.({
+        requestId: 'kreq-ws-1',
+        interruptMode: 'websocket',
+        interrupt: async () => ({ ok: true, accepted: true, status: 204 }),
+      })
+      await args.onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return {
+        ok: true,
+        status: 200,
+        body: response,
+        usage: response.usage,
+        terminalState: 'verified',
+        hopRequestId: 'kreq-ws-1',
+        upstreamSent: '1',
+        turnTiming: { transport: 'websocket', setup_ms: 2, first_byte_ms: 9, first_text_ms: 12 },
+        udsPacked: { used: true, delta: true, retriedFull: false },
+        nodeTiming: {
+          firstGeneratedEventType: 'response.completed',
+          firstReleaseType: 'response.completed',
+          clientFirstWriteSourceType: 'response.completed',
+        },
+      }
+    },
+  })
+  fx.args.ops.ensureCodexKernel = async () => ({ ok: true, health: { ok: true, uds_packed_v1: true } })
+  fx.args.req._responsesWsReplay = { previous_response_id: 'resp_prev_9' }
+  fx.args.req._onCodexInterruptReady = (info) => readyPayloads.push(info)
+
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.deepEqual(captured?.exec?.workerStatus, { ok: true, uds_packed_v1: true })
+  assert.deepEqual(captured?.envelope?.options?.ws_replay, { previous_response_id: 'resp_prev_9' })
+  assert.equal(readyPayloads.length, 1)
+  assert.equal(readyPayloads[0].interruptMode, 'websocket')
+  const attempt = fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.[0]
+  assert.equal(attempt?.kernel_request_id, 'kreq-ws-1')
+  assert.equal(attempt?.upstream?.first_text_ms, 12)
+  assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
+  assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})
+
+const expired401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: {
+    error: {
+      code: 'invalid_api_key',
+      message: 'Provided authentication token is expired. Please try signing in again.',
+    },
+  },
+}
+
+const revoked401 = {
+  ok: false,
+  status: 401,
+  committed: false,
+  body: { error: { code: 'invalid_api_key', message: 'invalidated oauth token' } },
+}
+
+test('Codex 401 token-expired rotates the access token and retries the same hop', async (t) => {
+  let hops = 0
+  const refreshCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async (args) => {
+      refreshCalls.push(args)
+      return {
+        ok: true,
+        access_token: 'at-rotated-2',
+        refresh_token: 'rt-kept',
+        expires_at: Date.now() + 240 * 3600_000,
+      }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.attempt_count, 2)
+  assert.equal(refreshCalls.length, 1)
+  assert.equal(refreshCalls[0].refreshToken, 'test-only')
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-rotated-2')
+})
+
+test('Codex 401 revoked does not rotate or retry', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return revoked401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: 'should-not-happen' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 两跳是既有跨槽 failover（revoked 号被排除后换 gpt-b 再试）——不是自愈轮换
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+  // 两个槽都没碰 token 端点
+  assert.equal(refreshCalls, 0)
+})
+
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
+})
+
+test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
+  let hops = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => ({ ok: false, error: 'refresh_failed' }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // 第一槽自愈失败后 401 属可 failover：换号再试一轮=既有行为，共两跳两槽
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, undefined)
+})
+
+test('Codex token-expired rotates once per slot and stops after failover', async (t) => {
+  let hops = 0
+  let refreshCalls = 0
+  const fx = fixture(t, {
+    hop: async () => {
+      hops += 1
+      return expired401
+    },
+    refresh: async () => {
+      refreshCalls += 1
+      return { ok: true, access_token: `at-rotated-${refreshCalls}`, refresh_token: 'rt-kept' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 401)
+  // gpt-a 自愈重试一次后仍 401 → 换 gpt-b 又自愈一次（两槽各一轮=上限）→ 终止透传
+  assert.equal(hops, 4)
+  assert.equal(refreshCalls, 2)
+})
+
+// ops = {} 是生产形态（deps.codexOps 从未被设置）：自愈必须靠内置的 refreshCodexAccessToken，
+// 不能依赖测试注入的 refresh。这里只注入 fetchImpl，走真实的令牌刷新与落盘逻辑，不碰网络。
+function tokenEndpointFetch(calls, answer) {
+  return async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body || '') })
+    return {
+      status: answer.status,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(answer.json),
+      json: async () => answer.json,
+    }
+  }
+}
+
+test('Codex 401 token-expired self-heals with the built-in refresh when ops carries none (production shape)', async (t) => {
+  let hops = 0
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops += 1
+      if (hops === 1) return expired401
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    fetchImpl: tokenEndpointFetch(endpointCalls, {
+      status: 200,
+      json: { access_token: 'at-built-in', refresh_token: 'rt-built-in', expires_in: 3600 },
+    }),
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(endpointCalls.length, 1)
+  assert.match(endpointCalls[0].body, /grant_type=refresh_token/)
+  assert.match(endpointCalls[0].body, /refresh_token=test-only/)
+  const cred = JSON.parse(
+    fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a', 'codex-credentials.json'), 'utf8'),
+  )
+  assert.equal(cred.accounts[0].access_token, 'at-built-in')
+})
+
+test('Codex 401 token-expired with a revoked refresh token parks the slot and asks the token endpoint once per slot', async (t) => {
+  const endpointCalls = []
+  const fx = fixture(t, {
+    hop: async () => expired401,
+    fetchImpl: tokenEndpointFetch(endpointCalls, { status: 401, json: { error: 'token_revoked' } }),
+  })
+  await handleCodexProtocol(fx.args)
+  // 请求以 401 结束（两个槽的 token 都过期且 RT 已吊销），没有死循环。
+  assert.equal(fx.res.statusCode, 401)
+  // 吊销只需发现一次：每个槽各问一次令牌端点，随后被标记为 oauth_revoked 不可调度。
+  assert.equal(endpointCalls.length, 2)
+  for (const id of ['gpt-a', 'gpt-b']) {
+    const parked = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', `${id}.json`), 'utf8'))
+    assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
+  }
+})

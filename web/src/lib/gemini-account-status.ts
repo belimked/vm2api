@@ -14,9 +14,73 @@ type LastInference = {
   started_at: string
   finished_at: string | null
   error_code: string | null
+  error_detail?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
 }
 
-type InferenceEvidence = { last_inference?: LastInference | null }
+export type GeminiPanelEvidence = {
+  last_business_success?: {
+    model: string
+    source: 'business'
+    finished_at: string
+    expires_at: string
+    valid: boolean
+  } | null
+  quota_status?: {
+    state: 'available' | 'partial' | 'exhausted' | 'unknown'
+    model_count: number
+    exhausted_models: string[]
+    unknown_count: number
+    reset_at: string | null
+    checked_at: string | null
+    snapshot_state?: 'fresh' | 'stale' | 'unknown'
+  }
+}
+type InferenceEvidence = GeminiPanelEvidence & {
+  last_inference?: LastInference | null
+}
+
+export function geminiBusinessEvidenceValid(
+  environment: GeminiPanelEvidence
+): boolean {
+  const evidence = environment.last_business_success
+  return (
+    evidence?.valid === true && Date.parse(evidence.expires_at) > Date.now()
+  )
+}
+
+export function geminiQuotaLabel(
+  environment: GeminiPanelEvidence
+): string | null {
+  const quota = environment.quota_status
+  if (!quota) return null
+  if (quota.state === 'exhausted')
+    return quota.snapshot_state === 'stale'
+      ? '额度仍受限，快照已过期待刷新'
+      : '额度耗尽，等待恢复'
+  if (quota.state === 'partial')
+    return `部分模型受限（${quota.exhausted_models.length}/${quota.model_count}）`
+  if (quota.state === 'unknown')
+    return quota.snapshot_state === 'stale'
+      ? '额度快照已过期，待刷新'
+      : '额度状态未知'
+  return null
+}
+
+export function geminiEvidenceDetail(
+  environment: InferenceEvidence
+): string | null {
+  const evidence = environment.last_business_success
+  return evidence
+    ? `最近业务推理完成：${evidence.model} · ${evidence.finished_at}${
+        geminiBusinessEvidenceValid(environment)
+          ? ''
+          : '（证据已过期或绑定已变更）'
+      }；仅表示协议完成，不保证任务正确性`
+    : null
+}
 
 type CragLicense = {
   product?: string
@@ -28,12 +92,50 @@ type CragLicense = {
   seat_required?: boolean
 }
 
+type AccountRestriction = {
+  reason: string
+  text: string
+  until: number | null
+}
+
+type AccountCircuit = {
+  state: 'closed' | 'open' | 'half_open'
+  failures: number
+  threshold: number
+  open_until: number | null
+  open_ms: number
+}
+
+type AccountUnschedulable = {
+  reason: string
+  detail?: string
+  at?: string
+  upstream_status?: number
+  error_code?: string
+}
+
+type AccountCheckMeta = {
+  state?: 'ok' | 'partial' | 'error' | 'reauth_required'
+  checked_at?: string | null
+  error_code?: string | null
+  error_message?: string | null
+  http_status?: number | null
+  eligibility?: string | null
+}
+
 type Account = Authorization &
   InferenceEvidence & {
     models_discovered?: boolean
     models: readonly string[]
     proxy_ready?: boolean
+    schedulable?: boolean
+    unschedulable?: AccountUnschedulable | null
+    unschedulable_reason?: string | null
+    unschedulable_detail?: string | null
+    restriction?: AccountRestriction | null
+    circuit?: AccountCircuit | null
     crag_license?: CragLicense | null
+    account?: AccountCheckMeta | null
   }
 
 type InventoryPrerequisites = {
@@ -47,6 +149,8 @@ const OAUTH_RUNTIME_LABELS: Readonly<Record<string, string>> = {
   gemini_oauth_tools_missing: '宿主缺少 Google 授权所需工具',
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪',
+  gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
+  gemini_sandbox_unavailable: '宿主非特权沙箱（bwrap）不可用',
 }
 
 export function geminiHostBlocker(
@@ -109,9 +213,12 @@ export function geminiInferenceLabel(environment: InferenceEvidence): string {
 }
 
 const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
-  gemini_location_unsupported: 'Google 地区资格受限',
+  gemini_location_unsupported: 'Google 403：地区或账号受限',
   gemini_account_verification_required: 'Google 账号需先完成浏览器验证',
-  gemini_account_ineligible: 'Google 账号不符合 Antigravity 资格',
+  gemini_client_unsupported: 'Google 拒绝当前客户端版本（UNSUPPORTED_CLIENT）',
+  gemini_account_ineligible: 'Google 账号不符合资格或可能已停用',
+  gemini_account_suspended: 'Google 已停用或封禁该账号（403）',
+  gemini_auth_failed: 'Google 拒绝账号认证凭据（403）',
   gemini_proxy_error: '代理连接错误',
   gemini_proxy_unavailable: '代理不可用',
   gemini_model_unavailable: '模型不可用',
@@ -120,21 +227,125 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_api_key_invalid: '该次请求的 API Key 被拒绝',
   gemini_api_key_rejected: '该次请求的 API Key 被拒绝',
   gemini_quota_exhausted: '额度用尽',
+  gemini_pool_overloaded: '号池高负载（全部账号不可调度）',
+  gemini_upstream_unavailable: '上游服务暂时不可用（503）',
+  gemini_content_rejected: '内容触发上游过滤（429）',
+  gemini_inference_failed: '上游请求失败',
   gemini_inference_timeout: '请求超时',
   gemini_inference_bad_input: '推理输入不受支持',
   gemini_inference_invalid_output: '响应无法解析',
   gemini_inference_output_limit: '响应超过长度限制',
   gemini_inference_tool_blocked: '不支持工具调用',
+  gemini_inference_start_failed: '本地推理进程启动失败',
+  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核不可用',
+  gemini_native_config_invalid: 'CRAGGemini 配置被载荷拒绝',
+  gemini_native_tty_unavailable: '宿主机虚拟终端资源耗尽',
+  gemini_native_bridge_timeout: 'CRAGGemini 桥接握手超时',
+  gemini_authorization_unavailable: 'Google 授权服务暂不可用',
+  gemini_terminal_unavailable: '宿主机终端服务不可用',
+  gemini_host_unavailable: 'Gemini 宿主服务暂不可用',
+  gemini_host_protocol_error: 'Gemini 宿主服务协议不兼容',
+  gemini_host_socket_missing: '找不到 Gemini 控制 socket',
+  gemini_host_socket_refused: 'Gemini 控制 socket 拒绝连接',
+  gemini_host_socket_denied: 'Gemini 控制 socket 无访问权限',
+  gemini_host_timeout: 'Gemini 宿主服务响应超时',
+  gemini_host_unsupported_platform: 'Gemini 宿主服务不支持当前平台',
+  gemini_host_invalid_socket: 'Gemini 控制 socket 路径无效',
+  gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
+  gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
+  gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
   license_required: '未绑定 CRAGGemini 订阅席位',
   license_expired: 'CRAGGemini 订阅许可已过期',
   license_not_yet_valid: 'CRAGGemini 许可尚未生效',
   license_invalid: 'CRAGGemini 许可无效',
   license_binding_mismatch: 'CRAGGemini 许可绑定不匹配',
+  license_payload_key_mismatch: 'CRAGGemini 许可与当前载荷版本不匹配',
   license_unconfigured: 'CRAGGemini 订阅未配置',
+  gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅同步中',
 }
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
 export const ANTIGRAVITY_MODEL_PREFIX = 'ag-'
+export const GEMINI_EFFORT_ORDER = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const
+
+const GEMINI_EFFORT_RANK = new Map<string, number>(
+  GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
+)
+const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
+const GOOGLE_GEMINI_PAREN_TIER_RE =
+  /\((minimal|low|medium|high|xhigh|extra-high|max)\)$/i
+const GOOGLE_GEMINI_DASH_TIER_RE =
+  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+
+function normalizeGeminiEffortToken(raw: string | undefined | null): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^thinking_level_/, '')
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
+  return GEMINI_EFFORT_RANK.has(s) ? s : ''
+}
+
+export function sortGeminiEfforts(tiers: readonly string[]): string[] {
+  const seen = new Set<string>()
+  for (const tier of tiers) {
+    const norm = normalizeGeminiEffortToken(tier)
+    if (norm) seen.add(norm)
+  }
+  return [...seen].sort(
+    (a, b) =>
+      (GEMINI_EFFORT_RANK.get(a) ?? 99) - (GEMINI_EFFORT_RANK.get(b) ?? 99)
+  )
+}
+
+export function isGoogleGeminiBase(modelId: string): boolean {
+  const stripped = String(modelId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  return GOOGLE_GEMINI_BASE_RE.test(stripped)
+}
+
+export function abstractGoogleGeminiId(rawId: string): {
+  baseId: string
+  effort: string | null
+  isTiered: boolean
+} {
+  const stripped = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  if (!isGoogleGeminiBase(stripped)) {
+    return { baseId: stripped, effort: null, isTiered: false }
+  }
+  const parenMatch = GOOGLE_GEMINI_PAREN_TIER_RE.exec(stripped)
+  if (parenMatch && parenMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(parenMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, parenMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(stripped)
+  if (dashMatch && dashMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(dashMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, dashMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  return { baseId: stripped, effort: null, isTiered: false }
+}
 
 export type GeminiModelProvider = 'google' | 'anthropic' | 'openai'
 
@@ -149,6 +360,7 @@ export type GeminiGroupedModel = {
   publicId: string
   provider: GeminiModelProvider
   quotaGroup: string
+  efforts: string[]
 }
 
 export type GeminiModelGroup = {
@@ -186,18 +398,51 @@ export function groupGeminiModels(
     anthropic: [],
     openai: [],
   }
-  const seen = new Set<string>()
+  const googleByBase = new Map<
+    string,
+    { entry: GeminiGroupedModel; efforts: string[] }
+  >()
+  const seenNonGoogle = new Set<string>()
   for (const raw of models) {
     const rawId = raw?.trim()
-    if (!rawId || seen.has(rawId)) continue
-    seen.add(rawId)
-    const meta = catalogMap.get(rawId)
-    const provider: GeminiModelProvider =
-      meta?.provider === 'google' ||
-      meta?.provider === 'anthropic' ||
-      meta?.provider === 'openai'
-        ? meta.provider
+    if (!rawId) continue
+    const rawMeta = catalogMap.get(rawId)
+    const preliminaryProvider: GeminiModelProvider =
+      rawMeta?.provider === 'google' ||
+      rawMeta?.provider === 'anthropic' ||
+      rawMeta?.provider === 'openai'
+        ? rawMeta.provider
         : inferModelProvider(rawId)
+    if (preliminaryProvider === 'google' && isGoogleGeminiBase(rawId)) {
+      const abs = abstractGoogleGeminiId(rawId)
+      const baseId = abs.baseId
+      const baseKey = baseId.toLowerCase()
+      const meta = rawMeta ?? catalogMap.get(baseId)
+      const quotaGroup =
+        meta?.quota_group ||
+        (baseKey.includes('argon') ? 'gemini-argon-wtu' : 'gemini')
+      let existing = googleByBase.get(baseKey)
+      if (!existing) {
+        const groupedEntry: GeminiGroupedModel = {
+          rawId: baseId,
+          publicId: baseId,
+          provider: 'google',
+          quotaGroup,
+          efforts: [],
+        }
+        existing = { entry: groupedEntry, efforts: [] }
+        googleByBase.set(baseKey, existing)
+        buckets.google.push(groupedEntry)
+      }
+      if (abs.isTiered && abs.effort) {
+        existing.efforts.push(abs.effort)
+        existing.entry.efforts = sortGeminiEfforts(existing.efforts)
+      }
+      continue
+    }
+    if (seenNonGoogle.has(rawId)) continue
+    seenNonGoogle.add(rawId)
+    const provider = preliminaryProvider
     const publicId =
       provider === 'google'
         ? rawId
@@ -205,13 +450,19 @@ export function groupGeminiModels(
           ? rawId
           : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
     const quotaGroup =
-      meta?.quota_group ||
+      rawMeta?.quota_group ||
       (provider !== 'google'
         ? '3p'
         : rawId.toLowerCase().includes('argon')
           ? 'gemini-argon-wtu'
           : 'gemini')
-    buckets[provider].push({ rawId, publicId, provider, quotaGroup })
+    buckets[provider].push({
+      rawId,
+      publicId,
+      provider,
+      quotaGroup,
+      efforts: [],
+    })
   }
   return (['google', 'anthropic', 'openai'] as const)
     .filter((provider) => buckets[provider].length > 0)
@@ -222,15 +473,45 @@ export function groupGeminiModels(
     }))
 }
 
+function isBlockedTestModel(id: string): boolean {
+  const lower = id.trim().toLowerCase()
+  return (
+    !lower ||
+    lower.endsWith('-disabled') ||
+    lower.startsWith('tab_') ||
+    lower.includes('-tiered') ||
+    lower.endsWith('-sonar')
+  )
+}
+
 export function defaultGeminiTestModel(models: readonly string[]): string {
   const clean = models.filter(Boolean)
   if (!clean.length) return ''
+  const usable = clean.filter((id) => !isBlockedTestModel(id))
+  const pool = usable.length ? usable : clean
+  const foldedPool: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of pool) {
+    const trimmed = rawId.trim()
+    const provider = inferModelProvider(trimmed)
+    const candidate =
+      provider === 'google' && isGoogleGeminiBase(trimmed)
+        ? abstractGoogleGeminiId(trimmed).baseId
+        : trimmed
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    foldedPool.push(candidate)
+  }
   return (
-    clean.find((id) => id === 'gemini-4-neon') ??
-    clean.find((id) => id === 'gemini-4-neon-high') ??
-    clean.find((id) => id.startsWith('gemini-4-neon')) ??
-    clean.find((id) => id.startsWith('gemini-')) ??
-    clean[0]
+    foldedPool.find((id) => id === 'gemini-4-neon') ??
+    foldedPool.find((id) => id.startsWith('gemini-4-neon')) ??
+    foldedPool.find((id) => id.startsWith('gemini-4-')) ??
+    foldedPool.find((id) => id === 'gemini-3.8-flash') ??
+    foldedPool.find((id) => id.startsWith('gemini-3.8-flash')) ??
+    foldedPool.find((id) => id === 'gemini-3.1-flash-image') ??
+    foldedPool.find((id) => id.startsWith('gemini-')) ??
+    foldedPool[0] ??
+    ''
   )
 }
 
@@ -238,9 +519,15 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_account_verification_required:
     '处理方式：在对应 Google 账号已登录的浏览器中打开「账号」页的 Google 验证链接完成核验，随后刷新账号并重新测试。',
   gemini_location_unsupported:
-    '处理方式：Google 限制当前出口地区（403 UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理后重试。',
+    '处理方式：Google 返回 403 拒绝 Antigravity，可能因出口地区不受支持，也可能因账号被停用；资格查询有时仍显示正常，请以实际对话为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理；若账号被停用，请申诉或更换账号。',
+  gemini_client_unsupported:
+    '处理方式：Google 拒绝当前 Antigravity 客户端版本或协议标识（403 UNSUPPORTED_CLIENT），不代表账号订阅失效；请先前往「设置 → Gemini 维护」更新 CRAGGemini，再刷新账号或重新测试。',
   gemini_account_ineligible:
-    '处理方式：Google 判定该账号暂不符合 Antigravity 资格，请核对订阅/年龄限制或更换可用个人账号。',
+    '处理方式：Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）。若上游为 TOS_VIOLATION，请在 Google 侧申诉或更换账号；资格查询不一定反映停用状态，请以实际对话测试确认。',
+  gemini_account_suspended:
+    '处理方式：Google 已停用或封禁该账号的 Antigravity 服务（403），请在 Google 侧提交申诉或更换其他健康账号。',
+  gemini_auth_failed:
+    '处理方式：Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号。',
   gemini_oauth_required:
     '处理方式：OAuth 凭据已失效或被吊销（401 / invalid_grant），请在「账号」页重新完成官方 Google 授权，并确保授权浏览器与代理出口地区一致。',
   gemini_api_key_invalid:
@@ -249,10 +536,16 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
     '处理方式：请在 Google AI Studio 核对 API Key 有效性、计费状态与项目权限后重新填写。',
   gemini_quota_exhausted:
     '处理方式：上游配额已耗尽（429），请等待配额重置、改用其他模型或切换至其他可用账号。',
+  gemini_pool_overloaded:
+    '处理方式：当前所有 Gemini 账号均不可调度或处于冷却/高负载，请检查账号状态或稍后重试。',
+  gemini_upstream_unavailable:
+    '处理方式：Google 上游返回 503 临时不可用，调度器已自动保留 agy 进程并切号，无需人工重启。',
+  gemini_content_rejected:
+    '处理方式：提示词触发上游内容过滤（429），账号配额未受影响，请调整提示词后重试。',
   gemini_proxy_error:
     '处理方式：请在「代理」页探活检查 SOCKS5 节点连通性与出口稳定性，或更换代理后重试。',
   gemini_proxy_unavailable:
-    '处理方式：绑定代理当前不可用，请在「代理」页重新绑定健康可用的 IPv4 SOCKS5 代理。',
+    '处理方式：绑定代理当前不可用，请在「代理」页重新绑定健康可用的 SOCKS5 / HTTP 代理（支持 IPv4 或域名）。',
   gemini_model_unavailable:
     '处理方式：所选模型未对当前账号开放，请先点击「拉取模型」刷新可用列表后再选。',
   gemini_models_empty:
@@ -267,15 +560,23 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_inference_tool_blocked:
     '处理方式：当前测试通道不允许该工具调用，请改用纯文本提示词测试。',
   gemini_inference_failed:
-    '处理方式：请先在「账号」页点击刷新确认是否触发 Google 身份验证/风控，再排查绑定代理与宿主服务日志。',
+    '处理方式：上游返回瞬态错误（如 502/520），调度器会自动切号重试；若持续失败请检查绑定代理连通性与宿主服务日志。',
   gemini_native_worker_unavailable:
     '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
+  gemini_native_config_invalid:
+    '处理方式：CRAGGemini 在握手前因配置字段不兼容退出，请前往「设置 → Gemini 维护」对齐宿主脚本与签名载荷版本后重试。',
   gemini_native_tty_unavailable:
     '处理方式：宿主机终端资源不足，请检查并重启宿主机 vm2api-gemini 服务。',
   gemini_native_bridge_timeout:
     '处理方式：本地桥接握手超时，请稍候重试或检查宿主机 vm2api-gemini 日志。',
   gemini_authorization_unavailable:
     '处理方式：宿主服务在线但未能拉起授权进程，请检查宿主机日志与绑定代理的出口连通性。',
+  gemini_sandbox_apparmor_restricted:
+    '处理方式：宿主机 AppArmor 限制了非特权 user namespace，请前往「设置 → Gemini 维护」执行「修复安装」或在宿主机运行 prepare-gemini。',
+  gemini_sandbox_unavailable:
+    '处理方式：宿主机非特权沙箱（bwrap）不可用，请前往「设置 → Gemini 维护」诊断宿主并检查 bubblewrap 与服务日志。',
+  gemini_host_resource_exhausted:
+    '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
     '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅席位。',
   license_expired:
@@ -283,14 +584,27 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   license_not_yet_valid:
     '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
   license_invalid:
-    '处理方式：请在「账号」页释放后重新绑定席位，或前往订阅页刷新宿主许可。',
+    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 席位」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
   license_binding_mismatch:
-    '处理方式：许可与当前环境设备绑定不一致，请在「账号」页重新绑定席位。',
+    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 席位」。',
+  license_payload_key_mismatch:
+    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 席位」以换签当前版本许可。',
   license_unconfigured:
     '处理方式：请先在「订阅 CRAG」或「导入 → Gemini」完成 CRAGGemini 兑换与激活。',
+  gemini_subscription_sync_pending:
+    '处理方式：宿主机上次订阅变更尚未完成同步，请点击「继续同步订阅」或稍候等待自动恢复。',
 }
 
-export function geminiInferenceErrorLabel(code?: string | null): string {
+export function geminiInferenceErrorLabel(
+  code?: string | null,
+  upstreamReason?: string | null
+): string {
+  if (
+    code === 'gemini_account_ineligible' &&
+    upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
+  ) {
+    return 'Google 因违反服务条款已停用该账号（TOS_VIOLATION）'
+  }
   if (
     code &&
     Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
@@ -300,8 +614,15 @@ export function geminiInferenceErrorLabel(code?: string | null): string {
 }
 
 export function geminiInferenceErrorAction(
-  code?: string | null
+  code?: string | null,
+  upstreamReason?: string | null
 ): string | null {
+  if (
+    code === 'gemini_account_ineligible' &&
+    upstreamReason?.trim().toUpperCase() === 'TOS_VIOLATION'
+  ) {
+    return '处理方式：Google 因违反服务条款停用了该账号的 Antigravity 服务（403 TOS_VIOLATION），请通过申诉链接提交申诉或更换其他健康账号。'
+  }
   if (
     code &&
     Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_ACTIONS, code)
@@ -312,7 +633,9 @@ export function geminiInferenceErrorAction(
     : null
 }
 
-function safeGoogleValidationUrl(value?: string | null): string | null {
+const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
+
+export function safeGoogleValidationUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
   try {
     const parsed = new URL(value.trim())
@@ -329,6 +652,27 @@ function safeGoogleValidationUrl(value?: string | null): string | null {
   }
 }
 
+export function safeGoogleAppealUrl(value?: string | null): string | null {
+  if (typeof value !== 'string' || !value || value.length > 2048) return null
+  try {
+    const parsed = new URL(value.trim())
+    if (parsed.username || parsed.password || parsed.hash) return null
+    if (
+      parsed.origin === 'https://forms.gle' &&
+      SAFE_FORMS_PATH.test(parsed.pathname) &&
+      !parsed.search
+    ) {
+      return parsed.href
+    }
+    if (parsed.origin === 'https://support.google.com') {
+      return parsed.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 /**
  * 上游资格提示。`lastInference` 是比账号检查更新的成功宿主推理时，
  * 说明验证已完成，旧的资格结论不再提示。
@@ -336,7 +680,10 @@ function safeGoogleValidationUrl(value?: string | null): string | null {
 export function geminiEligibilityNotice(
   account?: {
     eligibility?: string | null
+    upstream_reason?: string | null
+    error_message?: string | null
     validation_url?: string | null
+    appeal_url?: string | null
     checked_at?: string | null
   } | null,
   lastInference?: Pick<LastInference, 'state' | 'finished_at'> | null
@@ -344,6 +691,9 @@ export function geminiEligibilityNotice(
   label: string
   action: string
   validationUrl: string | null
+  appealUrl?: string | null
+  detail?: string | null
+  advisory: boolean
 } | null {
   if (lastInference?.state === 'completed' && lastInference.finished_at) {
     const checked = account?.checked_at ? Date.parse(account.checked_at) : NaN
@@ -351,8 +701,18 @@ export function geminiEligibilityNotice(
     // 抑制提示需要证明这次推理比资格结论更新。缺失或无法解析的 checked_at
     // 不是证明（面板的 checked_at 没有兜底，缺字段就下发 null），而误抑制会
     // 连一键验证链接一起藏掉，此时后端仍按 eligibility 冷却该账号。
-    if (Number.isFinite(checked) && Number.isFinite(finished) && finished >= checked) return null
+    if (
+      Number.isFinite(checked) &&
+      Number.isFinite(finished) &&
+      finished >= checked
+    )
+      return null
   }
+  const detail = account?.error_message?.trim() || null
+  const reason = account?.upstream_reason?.trim().toUpperCase() || null
+  const appealUrl = safeGoogleAppealUrl(
+    account?.appeal_url ?? account?.validation_url
+  )
   switch (account?.eligibility) {
     case 'verification_required':
       return {
@@ -360,32 +720,145 @@ export function geminiEligibilityNotice(
         action:
           '请在对应 Google 账号浏览器打开下方验证链接完成核验，随后返回刷新账号状态即可恢复对话。',
         validationUrl: safeGoogleValidationUrl(account.validation_url),
+        appealUrl: null,
+        detail,
+        advisory: false,
       }
     case 'location_unsupported':
       return {
-        label: 'Google 判定当前地区不支持 Antigravity（UNSUPPORTED_REGION）',
+        label: 'Google 返回 403：地区可能不受支持，或账号已被停用',
         action:
-          '请在「代理」页更换至支持地区（如美国住宅）的 SOCKS5 代理后刷新账号。',
+          '资格/拉取模型有时仍显示正常，请以实际对话为准。若为地区限制（UNSUPPORTED_REGION），请在「代理」页更换支持地区（如美国住宅）的 SOCKS5 代理后刷新；若账号被停用，请申诉或更换账号。',
         validationUrl: null,
+        appealUrl,
+        detail,
+        advisory: false,
+      }
+    case 'client_unsupported':
+      return {
+        label: 'Google 拒绝当前客户端版本或标识（UNSUPPORTED_CLIENT）',
+        action:
+          '这通常与客户端版本或协议标识有关，不代表账号订阅失效；请前往「设置 → Gemini 维护」升级最新 CRAGGemini，再刷新账号或测试对话验证。',
+        validationUrl: null,
+        appealUrl: null,
+        detail,
+        advisory: false,
       }
     case 'ineligible':
-      return {
-        label: 'Google 判定当前账号暂不符合 Antigravity 使用资格',
-        action: '请检查该 Google 账号订阅状态与年龄限制，或更换可用个人账号。',
-        validationUrl: null,
+      if (reason === 'TOS_VIOLATION') {
+        return {
+          label: 'Google 因违反服务条款已停用该账号（TOS_VIOLATION）',
+          action:
+            '该账号的 Antigravity 服务已被 Google 停用；如确认误判可打开下方申诉表单提交申诉，或更换其他健康账号。',
+          validationUrl: null,
+          appealUrl,
+          detail,
+          advisory: false,
+        }
       }
-    default:
-      return null
+      if (reason === 'ACCOUNT_SUSPENDED') {
+        return {
+          label: 'Google 已停用或封禁该账号（ACCOUNT_SUSPENDED）',
+          action:
+            '该账号的 Antigravity 服务已被 Google 停用，请在 Google 侧申诉或更换其他健康账号。',
+          validationUrl: null,
+          appealUrl,
+          detail,
+          advisory: false,
+        }
+      }
+      return {
+        label: 'Google 账号不符合资格或可能已被停用',
+        action:
+          '若以实际对话确认不可用，请核对订阅/年龄限制或更换账号；若上游原因为 TOS_VIOLATION，请在 Google 侧申诉。资格查询不一定反映停用状态，请以实际对话测试为准。',
+        validationUrl: null,
+        appealUrl,
+        detail,
+        advisory: false,
+      }
+    default: {
+      const validationUrl = safeGoogleValidationUrl(account?.validation_url)
+      return validationUrl
+        ? {
+            label: 'Google 返回了账号核验链接（不代表当前账号不可用）',
+            action:
+              '若对话提示需要身份核验，请在对应 Google 账号浏览器打开链接，完成核验后重试。',
+            validationUrl,
+            appealUrl: null,
+            detail: null,
+            advisory: true,
+          }
+        : null
+    }
   }
 }
 
 const PENDING_TONE: StatusTone = { key: 'pending', cls: 'none', text: '待验证' }
+
+const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
+  upstream_502: '上游 502 异常 · 已暂停调度',
+  proxy_502: '代理 502 异常 · 已暂停调度',
+  reauth_required: 'OAuth 凭证失效 · 需重新授权',
+  verification_required: '需完成 Google 身份验证',
+  location_unsupported: '账号/代理地区不支持',
+  ineligible: '账号资格受限',
+  tos_violation: '违反服务条款 · 已停用',
+  suspended: '账号已停用 · 需申诉或换号',
+  env_not_ready: '宿主环境未就绪 · 已暂停调度',
+  quota_restricted: '配额受限 · 已暂停调度',
+  client_unsupported: '客户端版本不受支持 · 已暂停调度',
+  error: '账号检查失败 · 已暂停调度',
+  partial: '账号信息不完整 · 已暂停调度',
+}
+
+export function geminiUnschedulableLabel(
+  reason?: string | null,
+  detail?: string | null
+): string {
+  if (
+    reason &&
+    Object.prototype.hasOwnProperty.call(UNSCHEDULABLE_REASON_LABELS, reason)
+  ) {
+    return UNSCHEDULABLE_REASON_LABELS[reason]
+  }
+  if (detail && detail.trim()) return detail.trim()
+  return '不可调度'
+}
+
+export function geminiAccountErrorText(
+  account?: AccountCheckMeta | null
+): string | null {
+  if (!account) return null
+  if (account.error_message && account.error_message.trim()) {
+    const statusSuffix =
+      typeof account.http_status === 'number' && account.http_status > 0
+        ? ` (HTTP ${account.http_status})`
+        : ''
+    return `${account.error_message.trim()}${
+      account.error_message.includes(String(account.http_status ?? ''))
+        ? ''
+        : statusSuffix
+    }`
+  }
+  if (account.error_code) {
+    return geminiInferenceErrorLabel(account.error_code)
+  }
+  if (account.state === 'reauth_required') return '需要重新完成 Google 授权'
+  if (account.state === 'error') return '定时状态检查失败，请检查代理或刷新账号'
+  return null
+}
 
 function candidateBlocker(
   environment: Account,
   hostBlocker?: string | null
 ): string | null {
   if (environment.auth_state !== 'authorized') return null
+  if (environment.unschedulable?.reason) {
+    return geminiUnschedulableLabel(
+      environment.unschedulable.reason,
+      environment.unschedulable.detail
+    )
+  }
   if (environment.auth_method === 'oauth' && environment.oauth_imported) {
     return '需完成官方 Google 授权'
   }
@@ -411,6 +884,8 @@ type GeminiGroup =
   | 'off'
   | 'none'
   | 'bad'
+  | 'restricted'
+  | 'quota_exhausted'
   | 'unschedulable'
   | 'pending'
   | 'host_failed'
@@ -435,40 +910,72 @@ export function geminiAccountStatus(
         ? `已发现 ${environment.models.length} 个模型`
         : '未发现可调用模型'
   const blocker = candidateBlocker(environment, hostBlocker)
-  const inference = inferenceTone(environment)
+  const inference = geminiBusinessEvidenceValid(environment)
+    ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
+    : inferenceTone(environment)
   let group: GeminiGroup
   let tone = authorization
-  switch (auth) {
-    case 'disabled':
-      group = 'off'
-      break
-    case 'reauth_required':
-      group = 'bad'
-      break
-    case 'authorizing':
-      group = 'pending'
-      break
-    case 'authorized':
-      if (blocker) {
-        group = 'unschedulable'
-        tone = { key: group, cls: 'bad', text: blocker }
-      } else if (inference.key === 'completed') {
-        group = 'host_verified'
-        tone = inference
-      } else if (inference.key === 'failed') {
-        group = 'host_failed'
-        tone = inference
-      } else {
+  if (environment.schedulable === false) {
+    group = 'off'
+    tone = { key: 'off', cls: 'off', text: '调度关' }
+  } else
+    switch (auth) {
+      case 'disabled':
+        group = 'off'
+        break
+      case 'reauth_required':
+        group = 'bad'
+        break
+      case 'authorizing':
         group = 'pending'
-        tone = inference.key === 'running' ? inference : PENDING_TONE
-      }
-      break
-    default:
-      group = 'none'
-  }
+        break
+      case 'authorized':
+        if (blocker) {
+          group = 'unschedulable'
+          tone = { key: group, cls: 'bad', text: blocker }
+        } else if (environment.quota_status?.state === 'exhausted') {
+          group = 'quota_exhausted'
+          tone = { key: group, cls: 'caution', text: '额度耗尽，等待恢复' }
+        } else if (
+          environment.circuit &&
+          environment.circuit.state !== 'closed'
+        ) {
+          group = 'restricted'
+          tone =
+            environment.circuit.state === 'open'
+              ? { key: 'circuit', cls: 'bad', text: '熔断中' }
+              : { key: 'circuit', cls: 'caution', text: '熔断探测' }
+        } else if (
+          environment.restriction &&
+          (!environment.restriction.until ||
+            environment.restriction.until > Date.now())
+        ) {
+          group = 'restricted'
+          tone = {
+            key: 'cool',
+            cls: 'caution',
+            text: environment.restriction.text || '冷却中',
+          }
+        } else if (inference.key === 'completed') {
+          group = 'host_verified'
+          tone = inference
+        } else if (inference.key === 'failed') {
+          group = 'host_failed'
+          tone = inference
+        } else {
+          group = 'pending'
+          tone = inference.key === 'running' ? inference : PENDING_TONE
+        }
+        break
+      default:
+        group = 'none'
+    }
   return {
     authorization,
     modelsLabel,
+    accountCheck: environment.account?.checked_at
+      ? `账号检查：${environment.account.state === 'ok' ? '正常' : environment.account.state === 'partial' ? '部分信息' : environment.account.state === 'reauth_required' ? '需重新授权' : '失败'} · ${environment.account.checked_at}`
+      : '尚无账号检查记录',
     blocker,
     inference,
     lastInference: environment.last_inference,

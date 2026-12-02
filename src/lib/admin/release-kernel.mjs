@@ -16,6 +16,25 @@ export const MAX_CRAG_V2_DOWNLOAD_BYTES = 512 * 1024 * 1024
 const CRAG_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-crag-(\\d+\\.\\d+\\.\\d+)(-legacy)?'
 const CRAG_PAYLOAD_TAG = new RegExp(`^${CRAG_PAYLOAD_TAG_PATTERN}$`)
 export const isCragPayloadTag = (tag) => typeof tag === 'string' && CRAG_PAYLOAD_TAG.test(tag)
+export function parseCragPayloadTag(tag) {
+  const trimmed = typeof tag === 'string' ? tag.trim() : ''
+  const match = CRAG_PAYLOAD_TAG.exec(trimmed)
+  if (!match) return null
+  const legacy = Boolean(match[2])
+  const baseVersion = match[1]
+  return { tag: trimmed, baseVersion, version: legacy ? `${baseVersion}-legacy` : baseVersion, legacy }
+}
+const GEMINI_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-gemini-(\\d+\\.\\d+\\.\\d+(?:-rc\\.\\d+)?)'
+const GEMINI_PAYLOAD_TAG = new RegExp(`^${GEMINI_PAYLOAD_TAG_PATTERN}$`)
+export const isGeminiPayloadTag = (tag) => typeof tag === 'string' && GEMINI_PAYLOAD_TAG.test(tag)
+export const geminiPayloadVersion = (tag) => (typeof tag === 'string' ? GEMINI_PAYLOAD_TAG.exec(tag)?.[1] || '' : '')
+export const GEMINI_REQUIRED_ASSETS = Object.freeze([
+  'craggemini',
+  'craggemini.payload.enc',
+  'libagy_bridge.so',
+  'crag-license-public.pem',
+  'manifest.json',
+])
 const CRAG_RELEASES_PAGE_SIZE = 30
 const CRAG_RELEASES_MAX_PAGES = 10
 const KERNEL_VERSION_LIST_MAX_PAGES = 3
@@ -294,17 +313,33 @@ function hasUniqueAssets(row, specs) {
   return specs.every((spec) => spec.ok && row.assets.filter((asset) => asset?.name === spec.asset).length === 1)
 }
 
-export async function listKernelReleaseVersions({ fetchImpl = globalThis.fetch } = {}) {
-  const versions = { 'cli-node': new Set(), crag: new Set() }
+function hasValidGeminiReleaseAssets(row, tag) {
+  return GEMINI_REQUIRED_ASSETS.every((name) => {
+    const matches = row.assets.filter((asset) => asset?.name === name)
+    if (matches.length !== 1) return false
+    const asset = matches[0]
+    const size = Number(asset.size)
+    if (Number.isFinite(size) && size > MAX_CRAG_V2_DOWNLOAD_BYTES) return false
+    const expected = `https://github.com/${GITHUB_REPO}/releases/download/${tag}/${name}`
+    const browserUrl = typeof asset.browser_download_url === 'string' ? asset.browser_download_url : ''
+    const apiUrl = typeof asset.url === 'string' ? asset.url : ''
+    if (browserUrl) return browserUrl === expected
+    return isAllowedKernelUrl(apiUrl)
+  })
+}
+
+export async function listKernelReleaseVersions({ includeLegacy = false, fetchImpl = globalThis.fetch } = {}) {
+  const versions = { 'cli-node': new Set(), crag: new Set(), craggemini: new Set() }
   for await (const rows of kernelReleasePages(fetchImpl, KERNEL_VERSION_LIST_MAX_PAGES)) {
     for (const row of rows) {
       if (row?.draft !== false || !Array.isArray(row.assets)) continue
-      const component = CRAG_PAYLOAD_TAG.exec(row.tag_name || '')
-      if (component) {
-        if (component[2]) continue
-        const tag = `v${component[1]}`
-        const release = { ...row, tag_name: tag, payload_tag: row.tag_name }
+      const parsed = parseCragPayloadTag(row.tag_name)
+      if (parsed) {
+        if (parsed.legacy && !includeLegacy) continue
+        const release = { ...row, tag_name: `v${parsed.baseVersion}`, payload_tag: row.tag_name }
         if (hasUniqueAssets(release, [selectCragV2Asset(release)])) versions.crag.add(row.tag_name)
+      } else if (isGeminiPayloadTag(row.tag_name || '')) {
+        if (hasValidGeminiReleaseAssets(row, row.tag_name)) versions.craggemini.add(row.tag_name)
       } else if (
         row.prerelease === false &&
         isReleaseTag(row.tag_name) &&
@@ -314,17 +349,21 @@ export async function listKernelReleaseVersions({ fetchImpl = globalThis.fetch }
       }
     }
   }
-  return { 'cli-node': [...versions['cli-node']], crag: [...versions.crag] }
+  return {
+    'cli-node': [...versions['cli-node']],
+    crag: [...versions.crag],
+    craggemini: [...versions.craggemini],
+  }
 }
 
-async function fetchCragPayloadRelease(version, fetchImpl) {
+async function fetchCragPayloadRelease(version, fetchImpl, { legacy = false } = {}) {
   // CRAG source is private. Only published component payloads are the public distribution channel.
   let incomplete
   for await (const rows of kernelReleasePages(fetchImpl, CRAG_RELEASES_MAX_PAGES)) {
     for (const row of rows) {
-      const match = CRAG_PAYLOAD_TAG.exec(row?.tag_name || '')
-      if (!match || match[2] || row.draft !== false) continue
-      const tag = `v${match[1]}`
+      const parsed = parseCragPayloadTag(row?.tag_name)
+      if (!parsed || parsed.legacy !== legacy || row.draft !== false) continue
+      const tag = `v${parsed.baseVersion}`
       if (version && version !== tag) continue
       const release = { ...row, tag_name: tag, payload_tag: row.tag_name }
       if (hasUniqueAssets(release, [selectCragV2Asset(release)])) return release
@@ -332,7 +371,8 @@ async function fetchCragPayloadRelease(version, fetchImpl) {
     }
   }
   if (incomplete) return incomplete
-  throw coded('github_http_404', `vm2api 没有发布对应的 CRAG 载荷${version ? ` (${version})` : ''}`)
+  const suffix = legacy ? '-legacy' : ''
+  throw coded('github_http_404', `vm2api 没有发布对应的 CRAG 载荷${version ? ` (${version}${suffix})` : suffix}`)
 }
 
 export async function fetchKernelReleaseMetadata({
@@ -348,10 +388,13 @@ export async function fetchKernelReleaseMetadata({
   const releasesUrl = `https://api.github.com/repos/${GITHUB_REPO}/releases`
   if (kernel === 'crag' && isCragPayloadTag(trimmed)) {
     const row = await fetchReleaseJson(`${releasesUrl}/tags/${trimmed}`, fetchImpl, 4 * 1024 * 1024)
-    if (row?.tag_name !== trimmed || row.draft !== false)
+    const parsed = parseCragPayloadTag(trimmed)
+    if (row?.tag_name !== trimmed || row.draft !== false || !parsed)
       throw coded('github_http_404', `vm2api 没有发布对应的 CRAG 载荷 (${trimmed})`)
-    return { ...row, tag_name: `v${CRAG_PAYLOAD_TAG.exec(trimmed)[1]}`, payload_tag: trimmed }
+    return { ...row, tag_name: `v${parsed.baseVersion}`, payload_tag: trimmed }
   }
+  const legacyMatch = kernel === 'crag' ? /^v?(\d+\.\d+\.\d+)-legacy$/.exec(trimmed) : null
+  if (legacyMatch) return fetchCragPayloadRelease(`v${legacyMatch[1]}`, fetchImpl, { legacy: true })
   const normalized = trimmed ? normalizeTag(trimmed) : ''
   if (trimmed && (!normalized || !isReleaseTag(normalized)))
     throw coded(
@@ -407,18 +450,22 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
   const cliNode = selectCliNodeAsset(payload)
   if (!cliNode.ok) return cliNode
   const ccNode = selectCcNodeAsset(payload)
-  if (!ccNode.ok) return ccNode
+  if (!ccNode.ok && ccNode.code !== 'cc_node_asset_missing') return ccNode
   const crag = selectCragAsset(payload)
-  if (!crag.ok) return crag
+  if (!crag.ok && crag.code !== 'crag_asset_missing') return crag
   let kernelBytes
   let cliBytes
-  let ccBytes
-  let cragBytes
+  let ccBytes = null
+  let cragBytes = null
   try {
     kernelBytes = await fetchReleaseBytes(kernel.url, fetchImpl, MAX_KERNEL_DOWNLOAD_BYTES, KERNEL_RELEASE_ASSET)
     cliBytes = await fetchReleaseBytes(cliNode.url, fetchImpl, MAX_CLI_NODE_DOWNLOAD_BYTES, CLI_NODE_RELEASE_ASSET)
-    ccBytes = await fetchReleaseBytes(ccNode.url, fetchImpl, MAX_CC_NODE_DOWNLOAD_BYTES, CC_NODE_RELEASE_ASSET)
-    cragBytes = await fetchReleaseBytes(crag.url, fetchImpl, MAX_CRAG_DOWNLOAD_BYTES, KERNEL_CRAG_RELEASE_ASSET)
+    if (ccNode.ok) {
+      ccBytes = await fetchReleaseBytes(ccNode.url, fetchImpl, MAX_CC_NODE_DOWNLOAD_BYTES, CC_NODE_RELEASE_ASSET)
+    }
+    if (crag.ok) {
+      cragBytes = await fetchReleaseBytes(crag.url, fetchImpl, MAX_CRAG_DOWNLOAD_BYTES, KERNEL_CRAG_RELEASE_ASSET)
+    }
   } catch (error) {
     return {
       ok: false,
@@ -442,9 +489,11 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
       }
     }
   }
-  const ccCheck = inspectLinuxAmd64Elf(ccBytes)
-  if (!ccCheck.ok) {
-    return { ok: false, code: 'cc_node_not_elf', error: ccCheck.error || 'cc-node binary is not a linux amd64 ELF' }
+  if (ccBytes) {
+    const ccCheck = inspectLinuxAmd64Elf(ccBytes)
+    if (!ccCheck.ok) {
+      return { ok: false, code: 'cc_node_not_elf', error: ccCheck.error || 'cc-node binary is not a linux amd64 ELF' }
+    }
   }
   return {
     ok: true,
@@ -458,11 +507,13 @@ export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.f
       size: cliBytes.length,
       bytes: cliBytes,
     },
-    ccNode: {
-      asset: ccNode.asset,
-      size: ccBytes.length,
-      bytes: ccBytes,
-    },
-    crag: { asset: crag.asset, size: cragBytes.length, bytes: cragBytes },
+    ccNode: ccBytes
+      ? {
+          asset: ccNode.asset,
+          size: ccBytes.length,
+          bytes: ccBytes,
+        }
+      : null,
+    crag: cragBytes ? { asset: crag.asset, size: cragBytes.length, bytes: cragBytes } : null,
   }
 }

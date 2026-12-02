@@ -1,16 +1,23 @@
+import { execFile } from 'node:child_process'
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { CRAG_GEMINI_PRODUCT, readCragGeminiPackageAuthority, readPinnedCragGeminiPublicKeySha256 } from './payload.mjs'
+
+const execFileAsync = promisify(execFile)
 
 const DEFAULT_AUTHORITY = 'https://www.vm2api.org/gemini'
 const HOST_DOMAIN = 'crag-gemini-host-v1:'
+const HOST_ID_MOUNT = '/run/crag-host-machine-id'
 const MAX_HOST_ENTITLEMENT_BYTES = 1536 * 1024
 const MAX_SUBSCRIPTION_TOKEN_BYTES = 8192
 const MAX_HOST_ROSTER_ENTRIES = 10_000
 const MAX_HOST_GRANTS = 10_000
 const HEX64 = /^[a-f0-9]{64}$/
+const ORDER_ID_RE = /^[0-9a-zA-Z_-]{1,64}$/
 const VOUCHER_RE = /^CRAGR1\.[A-Za-z0-9_-]{43}$/
+const RENEWAL_PROOF_RE = /^CRAGRP1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
 
 const AUTHORITY_ERRORS = new Map([
   ['redeem_unavailable', 404],
@@ -31,20 +38,48 @@ const AUTHORITY_ERRORS = new Map([
   ['license_binding_mismatch', 400],
 ])
 
+export const RECOVERABLE_GEMINI_SEAT_CODES = new Set([
+  'license_required',
+  'license_binding_mismatch',
+  'license_expired',
+  'license_payload_key_mismatch',
+  'license_format_superseded',
+])
+
+export const GEMINI_SANDBOX_ERROR_CODES = new Set(['gemini_sandbox_apparmor_restricted', 'gemini_sandbox_unavailable'])
+
+export const GEMINI_HOST_RESOURCE_ERROR_CODES = new Set(['gemini_host_resource_exhausted'])
+
+export const GEMINI_HOST_RESOURCE_MESSAGES = {
+  gemini_host_resource_exhausted:
+    '宿主机文件描述符耗尽（EMFILE/ENFILE），Gemini 许可进程无法启动；请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
+}
+
+export const GEMINI_SANDBOX_MESSAGES = {
+  gemini_sandbox_apparmor_restricted:
+    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动；请在宿主机执行 prepare-gemini 或前往「设置 → Gemini 维护」执行修复安装',
+  gemini_sandbox_unavailable:
+    '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程；请前往「设置 → Gemini 维护」诊断宿主并检查宿主服务日志',
+}
+
 export const GEMINI_LICENSE_MESSAGES = {
   license_required: '当前 Gemini OAuth 环境尚未绑定 CRAGGemini 订阅席位，请先绑定席位或激活许可。',
   license_expired: 'CRAGGemini 宿主机订阅或实例许可已过期，请续费或重新激活。',
   license_not_yet_valid: 'CRAGGemini 许可尚未生效，请检查系统 UTC 时间。',
   license_invalid: 'CRAGGemini 订阅许可或签名载荷无效。',
   license_binding_mismatch: 'CRAGGemini 许可与当前环境、设备或宿主机订阅名单不匹配。',
+  license_payload_key_mismatch: 'CRAGGemini 席位许可与当前已安装加密载荷密钥不匹配，请重新绑定席位以换签。',
   license_unconfigured: 'CRAGGemini 尚未配置加密载荷或订阅信任根。',
+  license_format_superseded: '当前 CRAGGemini 许可格式已过期，请重新绑定席位以换签新版许可。',
+  gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅正在同步上次变更，请稍候自动恢复或点击「继续同步订阅」。',
   gemini_subscription_oauth_only: '纯 API Key 模式不运行 CRAGGemini，无需绑定 CRAG 订阅席位。',
   gemini_subscription_not_active: '请先为宿主机兑换 CRAGGemini 订阅凭证。',
   gemini_subscription_reclaim_unsupported: '当前宿主机订阅版本不支持 CRAGH2 席位回收，请先升级订阅格式。',
   gemini_subscription_authority_unavailable: '无法连接 CRAGGemini 授权中心，请稍后重试。',
   gemini_subscription_invalid_entitlement: 'CRAGGemini 授权中心返回的宿主权益签名无效。',
   gemini_subscription_invalid_voucher: '请输入有效的 CRAGR1 兑换码。',
-  gemini_subscription_package_unready: '宿主机尚未安装可信的 CRAGGemini 加密载荷。',
+  gemini_subscription_package_unready:
+    '宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。',
   gemini_subscription_busy: 'CRAGGemini 订阅操作正在进行中，请稍后重试。',
   gemini_subscription_invalid_code: '请输入有效的 CRAGS1 / CRAGL1 / CRAGK1 许可码。',
   slot_limit_reached: 'CRAGGemini 宿主机订阅席位已满，请先删除/释放旧环境或扩容订阅。',
@@ -69,6 +104,18 @@ function fail(code, status = 500, extra = {}) {
 }
 
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex')
+
+function normalizeDeviceUuid(value) {
+  if (typeof value !== 'string') return null
+  const clean = value.trim().toLowerCase().replaceAll('-', '')
+  if (!/^[a-f0-9]{32}$/.test(clean) || /^(0{32}|f{32})$/.test(clean)) return null
+  return clean
+}
+
+function uuidToHostId(value) {
+  const clean = normalizeDeviceUuid(value)
+  return clean ? sha256Hex(`${HOST_DOMAIN}${clean}`) : null
+}
 
 function decodeBase64Url(value, expectedLength = null) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) throw fail('license_invalid', 403)
@@ -295,7 +342,7 @@ export function verifyCragGeminiSlotPermit(
     'wrapped_key',
   ])
   if (
-    permit.version !== 1 ||
+    (permit.version !== 1 && permit.version !== 2) ||
     permit.product !== CRAG_GEMINI_PRODUCT ||
     !HEX64.test(permit.host_id) ||
     !Number.isSafeInteger(permit.seat) ||
@@ -321,7 +368,7 @@ export function verifyCragGeminiSlotPermit(
     throw fail('license_binding_mismatch', 403)
   }
   if (expectedPayloadKeyId && permit.payload_key_id !== expectedPayloadKeyId) {
-    throw fail('license_invalid', 403)
+    throw fail('license_payload_key_mismatch', 403)
   }
 
   if (entitlementClaims.version === 1) {
@@ -412,6 +459,34 @@ function resolveOrigin(origin) {
   return normalized
 }
 
+export function supportsCragGeminiWrapV2(capabilities) {
+  return (
+    Boolean(capabilities) &&
+    typeof capabilities === 'object' &&
+    capabilities.product === CRAG_GEMINI_PRODUCT &&
+    Array.isArray(capabilities.wrap_profiles) &&
+    capabilities.wrap_profiles.includes(2)
+  )
+}
+
+export async function probeCragGeminiCapabilities(binPath, { execFileImpl = execFileAsync } = {}) {
+  if (typeof binPath !== 'string' || !binPath.trim()) return null
+  try {
+    const result = await execFileImpl(binPath, ['--license-capabilities'], {
+      timeout: 5000,
+      maxBuffer: 65536,
+      encoding: 'utf8',
+      windowsHide: true,
+    })
+    const stdout = typeof result === 'string' ? result : result?.stdout
+    if (typeof stdout !== 'string' || !stdout.trim()) return null
+    const parsed = JSON.parse(stdout)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 export function createGeminiCragSubscription({
   projectRoot,
   dataDir = null,
@@ -420,10 +495,11 @@ export function createGeminiCragSubscription({
   publicKeyFile = process.env.KIN_GEMINI_PUBLIC_KEY_FILE || null,
   expectedPublicKeySha256 = null,
   resolveAuthority = null,
+  probeCapabilities = null,
   callHost,
   fetchImpl = globalThis.fetch,
   origin = null,
-  machineIdFile = process.env.KIN_CRAG_HOST_ID_FILE || '/etc/machine-id',
+  machineIdFile = process.env.KIN_CRAG_HOST_ID_FILE || null,
 } = {}) {
   const authorityOrigin = resolveOrigin(origin)
   const publicDir = cragGeminiSubscriptionPublicDirectory(projectRoot, dataDir)
@@ -435,7 +511,25 @@ export function createGeminiCragSubscription({
   const credentialFile = path.join(privateDir, 'credential')
   const AUTO_BIND_BACKOFF_MS = 30_000
   const autoBindBackoff = new Map()
+  let lastExpiryRefresh = null
   let busy = false
+
+  function resolvedPayloadDir() {
+    return payloadDir || process.env.KIN_GEMINI_PAYLOAD_DIR || path.join(projectRoot, 'share', 'gemini', 'current')
+  }
+
+  async function probeSupportsWrapV2() {
+    const binPath = path.join(resolvedPayloadDir(), 'craggemini')
+    try {
+      const caps =
+        typeof probeCapabilities === 'function'
+          ? await probeCapabilities(binPath)
+          : await probeCragGeminiCapabilities(binPath)
+      return supportsCragGeminiWrapV2(caps)
+    } catch {
+      return false
+    }
+  }
 
   function ensureStorage() {
     fs.mkdirSync(baseDir, { recursive: true, mode: 0o755 })
@@ -453,10 +547,16 @@ export function createGeminiCragSubscription({
       return saved
     }
     let raw = null
-    try {
-      const text = fs.readFileSync(machineIdFile, 'utf8').trim().toLowerCase().replaceAll('-', '')
-      if (/^[a-f0-9]{32}$/.test(text) && !/^(0{32}|f{32})$/.test(text)) raw = text
-    } catch { }
+    const machineIdCandidates = machineIdFile ? [machineIdFile] : [HOST_ID_MOUNT, '/etc/machine-id']
+    for (const candidate of machineIdCandidates) {
+      try {
+        const text = fs.readFileSync(candidate, 'utf8').trim().toLowerCase().replaceAll('-', '')
+        if (/^[a-f0-9]{32}$/.test(text) && !/^(0{32}|f{32})$/.test(text)) {
+          raw = text
+          break
+        }
+      } catch {}
+    }
     const derived = raw
       ? sha256Hex(`${HOST_DOMAIN}${raw}`)
       : sha256Hex(`${HOST_DOMAIN}${randomBytes(16).toString('hex')}`)
@@ -487,7 +587,7 @@ export function createGeminiCragSubscription({
   // 3. Explicit `expectedPublicKeySha256` or the git-tracked pin in `deploy/payload.json`.
   function packageAuthority() {
     if (resolveAuthority) return resolveAuthority()
-    const dir = payloadDir || process.env.KIN_GEMINI_PAYLOAD_DIR || path.join(projectRoot, 'share', 'gemini', 'current')
+    const dir = resolvedPayloadDir()
     const keyFile = typeof publicKeyFile === 'string' ? publicKeyFile.trim() : ''
     try {
       let trustedPem = publicKeyPem
@@ -507,6 +607,22 @@ export function createGeminiCragSubscription({
     }
   }
 
+  async function ensurePackageAuthority() {
+    try {
+      return packageAuthority()
+    } catch (error) {
+      if (error?.code !== 'gemini_subscription_package_unready' || typeof callHost !== 'function') {
+        throw error
+      }
+      try {
+        await callHost('ensure-payload', {})
+      } catch {
+        throw error
+      }
+      return packageAuthority()
+    }
+  }
+
   function readLocalEntitlement(authority) {
     const hostId = readOptionalFile(hostIdFile, 128)?.trim()
     const code = readOptionalFile(entitlementFile, MAX_HOST_ENTITLEMENT_BYTES + 1)?.trim()
@@ -515,22 +631,24 @@ export function createGeminiCragSubscription({
     return { hostId, code, claims }
   }
 
-  async function callAuthority(action, hostId, credential, body) {
+  async function callAuthority(action, hostId, credential, body, { extraHeaders = null } = {}) {
     let status = 502
     let code = null
     let requestId = null
     try {
+      const headers = {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+      }
+      if (credential) headers.authorization = `Bearer ${credential}`
       const response = await fetchImpl(`${authorityOrigin}/v1/host-subscriptions/${action}`, {
         method: 'POST',
         redirect: 'error',
         cache: 'no-store',
         signal: AbortSignal.timeout(10_000),
-        headers: {
-          authorization: `Bearer ${credential}`,
-          'content-type': 'application/json',
-          accept: 'application/json',
-        },
-        body: JSON.stringify({ host_id: hostId, ...body }),
+        headers,
+        body: JSON.stringify(action === 'migrate' ? body : { host_id: hostId, ...body }),
       })
       status = response.status
       requestId = response.headers.get('x-request-id') || null
@@ -546,6 +664,45 @@ export function createGeminiCragSubscription({
     }
     if (code) throw fail(code, AUTHORITY_ERRORS.get(code) || status, { authorityRequestId: requestId })
     throw fail('gemini_subscription_authority_unavailable', 502, { authorityRequestId: requestId })
+  }
+
+  async function callAuthorityWithRecovery(action, hostId, credential, body, local, allowRecovery = true) {
+    try {
+      return await callAuthority(action, hostId, credential, body)
+    } catch (error) {
+      if (error?.code !== 'auth_forbidden' || !allowRecovery || !credential) throw error
+      if (!local) {
+        error.recovery = 'host_id_collision'
+        throw error
+      }
+      const replacement = randomBytes(32).toString('base64url')
+      try {
+        await callAuthority('recover', hostId, replacement, { entitlement: local.code })
+      } catch (recoveryError) {
+        error.recovery =
+          recoveryError?.code === 'auth_forbidden'
+            ? 'host_id_collision'
+            : recoveryError?.code === 'gemini_subscription_authority_unavailable'
+              ? 'unavailable'
+              : 'failed'
+        throw error
+      }
+      ensureStorage()
+      publishFile(credentialFile, `${replacement}\n`, 0o600)
+      return callAuthority(action, hostId, replacement, body)
+    }
+  }
+
+  function rebuildLocalIdentity() {
+    ensureStorage()
+    const nextHostId = sha256Hex(`${HOST_DOMAIN}${randomBytes(16).toString('hex')}`)
+    removeFile(entitlementFile)
+    removeFile(syncMarkerFile)
+    removeFile(credentialFile)
+    publishFile(hostIdFile, `${nextHostId}\n`, 0o644)
+    autoBindBackoff.clear()
+    lastExpiryRefresh = null
+    return nextHostId
   }
 
   async function withLock(fn) {
@@ -594,11 +751,11 @@ export function createGeminiCragSubscription({
       env.crag_license?.seat_required === true
     if (!isCragSub) return false
     if (env.crag_license?.valid === true) return false
-    if (env.crag_license?.code && env.crag_license.code !== 'license_required') return false
+    if (env.crag_license?.code && !RECOVERABLE_GEMINI_SEAT_CODES.has(env.crag_license.code)) return false
     return true
   }
 
-  function formatStatus({ hostId, authority, local, remote = null }) {
+  function formatStatus({ hostId, authority, local, remote = null, credentialRecovery = null }) {
     const now = Math.floor(Date.now() / 1000)
     const syncPending = fs.existsSync(syncMarkerFile)
     if (!local) {
@@ -618,6 +775,7 @@ export function createGeminiCragSubscription({
         used_slots: 0,
         available_slots: 0,
         reclaim_supported: false,
+        ...(credentialRecovery ? { credential_recovery: credentialRecovery } : {}),
       }
     }
     const { claims } = local
@@ -649,53 +807,243 @@ export function createGeminiCragSubscription({
       available_slots: availableSlots,
       reclaim_supported: claims.version === 2,
       ...(Array.isArray(remote?.quota_grants) ? { quota_grants: remote.quota_grants } : {}),
+      ...(credentialRecovery ? { credential_recovery: credentialRecovery } : {}),
+    }
+  }
+
+  async function syncFromAuthorityLocked(authority) {
+    const hostId = resolveHostId(false)
+    let local = null
+    try {
+      local = readLocalEntitlement(authority)
+    } catch {
+      local = null
+    }
+    const pendingSync = fs.existsSync(syncMarkerFile)
+    const rawCred = readOptionalFile(credentialFile, 128)?.trim()
+    let cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+
+    // Bootstrap path: no local entitlement and no pending sync. Probe Authority by
+    // host_id (with optional credential) so direct-credited or admin-migrated
+    // CRAGGemini hosts automatically pull their signed CRAGH2 entitlement and bind
+    // a random local device credential on first sync.
+    if (!local && !pendingSync) {
+      try {
+        const data = await callAuthority('status', hostId, cred, {})
+        if (typeof data?.entitlement === 'string' && data.entitlement.trim()) {
+          const trimmed = data.entitlement.trim()
+          const nextClaims = verifyCragGeminiHostEntitlement(trimmed, hostId, authority.publicKey, {
+            allowExpired: true,
+          })
+          ensureStorage()
+          resolveHostId(true)
+          publishFile(entitlementFile, `${trimmed}\n`, 0o644)
+          local = { hostId, code: trimmed, claims: nextClaims }
+          if (!cred) {
+            cred = resolveCredential(hostId, true)
+            await callAuthority('recover', hostId, cred, { entitlement: trimmed }).catch(() => {})
+          }
+          return { hostId, local, remote: data, clearedOrphan: false }
+        }
+        return { hostId, local: null, remote: null, clearedOrphan: false }
+      } catch (error) {
+        if (
+          error?.code === 'not_found' ||
+          error?.code === 'auth_forbidden' ||
+          error?.code === 'host_subscription_inactive'
+        ) {
+          return {
+            hostId,
+            local: null,
+            remote: null,
+            clearedOrphan: false,
+            credentialRecovery: error?.code === 'auth_forbidden' ? 'host_id_collision' : null,
+          }
+        }
+        throw error
+      }
+    }
+
+    if (!cred) {
+      if (pendingSync && !local) {
+        removeFile(syncMarkerFile)
+        autoBindBackoff.clear()
+        return { hostId, local: null, remote: null, clearedOrphan: true }
+      }
+      if (local) {
+        // Local signed entitlement survived without a local credential: self-recover.
+        cred = resolveCredential(hostId, true)
+        try {
+          await callAuthority('recover', hostId, cred, { entitlement: local.code })
+        } catch {
+          return { hostId, local, remote: null, clearedOrphan: false }
+        }
+      } else {
+        return { hostId, local, remote: null, clearedOrphan: false }
+      }
+    }
+
+    try {
+      const data = await callAuthorityWithRecovery('status', hostId, cred, {}, local)
+      if (typeof data?.entitlement === 'string' && data.entitlement.trim()) {
+        const trimmed = data.entitlement.trim()
+        const nextClaims = verifyCragGeminiHostEntitlement(trimmed, hostId, authority.publicKey, {
+          allowExpired: true,
+        })
+        if (local && nextClaims.revision < local.claims.revision) {
+          throw fail('gemini_subscription_invalid_entitlement', 502)
+        }
+        if (!local || nextClaims.revision > local.claims.revision || trimmed !== local.code) {
+          publishFile(entitlementFile, `${trimmed}\n`, 0o644)
+          local = { hostId, code: trimmed, claims: nextClaims }
+        }
+      }
+      if (pendingSync) {
+        removeFile(syncMarkerFile)
+        autoBindBackoff.clear()
+      }
+      return { hostId, local, remote: data, clearedOrphan: false }
+    } catch (error) {
+      if (
+        pendingSync &&
+        !local &&
+        (error?.code === 'not_found' ||
+          error?.code === 'host_subscription_inactive' ||
+          error?.code === 'auth_forbidden')
+      ) {
+        removeFile(syncMarkerFile)
+        autoBindBackoff.clear()
+        return {
+          hostId,
+          local: null,
+          remote: null,
+          clearedOrphan: true,
+          credentialRecovery: error?.code === 'auth_forbidden' ? 'host_id_collision' : null,
+        }
+      }
+      if (error?.code === 'auth_forbidden' && error?.recovery && local) {
+        return { hostId, local, remote: null, clearedOrphan: false, credentialRecovery: error.recovery }
+      }
+      throw error
     }
   }
 
   return {
     publicDir,
 
+    purchaseDeviceId() {
+      return resolveHostId(true)
+    },
+
+    hasSyncPending() {
+      return fs.existsSync(syncMarkerFile)
+    },
+
+    async recover() {
+      if (!fs.existsSync(syncMarkerFile)) return { recovered: false, pending: false }
+      return withLock(async () => {
+        if (!fs.existsSync(syncMarkerFile)) return { recovered: false, pending: false }
+        let authority
+        try {
+          authority = await ensurePackageAuthority()
+        } catch {
+          return { recovered: false, pending: true }
+        }
+        const synced = await syncFromAuthorityLocked(authority)
+        const status = formatStatus({
+          hostId: synced.hostId,
+          authority,
+          local: synced.local,
+          remote: synced.remote,
+          credentialRecovery: synced.credentialRecovery ?? null,
+        })
+        if (synced.clearedOrphan) return { recovered: true, cleared_orphan: true, status }
+        return { recovered: true, status }
+      })
+    },
+
+    async refreshExpiredEntitlement() {
+      if (busy || fs.existsSync(syncMarkerFile) || !fs.existsSync(entitlementFile)) {
+        return { refreshed: false }
+      }
+      let authority
+      let local
+      try {
+        authority = packageAuthority()
+        local = readLocalEntitlement(authority)
+      } catch {
+        return { refreshed: false }
+      }
+      const nowMs = Date.now()
+      if (!local || local.claims.expires_at * 1000 > nowMs) return { refreshed: false }
+      if (lastExpiryRefresh?.code === local.code && nowMs < lastExpiryRefresh.retryAfter) {
+        return { refreshed: false }
+      }
+      lastExpiryRefresh = { code: local.code, retryAfter: nowMs + AUTO_BIND_BACKOFF_MS }
+      return withLock(async () => {
+        if (fs.existsSync(syncMarkerFile)) return { refreshed: false }
+        const synced = await syncFromAuthorityLocked(authority)
+        const status = formatStatus({
+          hostId: synced.hostId,
+          authority,
+          local: synced.local,
+          remote: synced.remote,
+          credentialRecovery: synced.credentialRecovery ?? null,
+        })
+        if (status.active) {
+          lastExpiryRefresh = null
+          autoBindBackoff.clear()
+          return { refreshed: true, status }
+        }
+        return { refreshed: false, status }
+      })
+    },
+
     async status({ sync = false } = {}) {
       let authority = null
       try {
-        authority = packageAuthority()
+        authority = sync ? await ensurePackageAuthority() : packageAuthority()
       } catch {
         return formatStatus({ hostId: readOptionalFile(hostIdFile, 128)?.trim() || null, authority: null, local: null })
       }
-      const hostId = resolveHostId(false)
-      let local = readLocalEntitlement(authority)
-      let remote = null
-      if (sync && local) {
-        const cred = resolveCredential(hostId, false)
-        const data = await callAuthority('status', hostId, cred, {})
-        const nextClaims = verifyCragGeminiHostEntitlement(data.entitlement, hostId, authority.publicKey, {
-          allowExpired: true,
+      if (sync) {
+        return withLock(async () => {
+          const synced = await syncFromAuthorityLocked(authority)
+          return formatStatus({
+            hostId: synced.hostId,
+            authority,
+            local: synced.local,
+            remote: synced.remote,
+            credentialRecovery: synced.credentialRecovery ?? null,
+          })
         })
-        if (nextClaims.revision < local.claims.revision) throw fail('gemini_subscription_invalid_entitlement', 502)
-        if (nextClaims.revision > local.claims.revision) {
-          publishFile(entitlementFile, `${data.entitlement}\n`, 0o644)
-          local = { hostId, code: data.entitlement, claims: nextClaims }
-        }
-        remote = data
       }
-      return formatStatus({ hostId, authority, local, remote })
+      const hostId = resolveHostId(false)
+      const local = readLocalEntitlement(authority)
+      return formatStatus({ hostId, authority, local, remote: null })
     },
 
     async redeem(redemptionCode) {
       const code = typeof redemptionCode === 'string' ? redemptionCode.trim() : ''
       if (!validVoucher(code)) throw fail('gemini_subscription_invalid_voucher', 400)
       return withLock(async () => {
-        const authority = packageAuthority()
+        const authority = await ensurePackageAuthority()
         const hostId = resolveHostId(true)
         const cred = resolveCredential(hostId, true)
         const previous = readLocalEntitlement(authority)
         publishFile(syncMarkerFile, 'pending\n', 0o644)
         try {
-          const data = await callAuthority('redeem', hostId, cred, {
-            redemption_code: code,
-            issuer_public_key_id: authority.issuerId,
-            payload_key_id: authority.payloadKeyId,
-          })
+          const data = await callAuthorityWithRecovery(
+            'redeem',
+            hostId,
+            cred,
+            {
+              redemption_code: code,
+              issuer_public_key_id: authority.issuerId,
+              payload_key_id: authority.payloadKeyId,
+            },
+            previous,
+          )
           const claims = verifyCragGeminiHostEntitlement(data.entitlement, hostId, authority.publicKey, {
             allowExpired: true,
           })
@@ -715,9 +1063,204 @@ export function createGeminiCragSubscription({
       })
     },
 
+    async redeemRenewal(redemptionCode) {
+      return this.redeem(redemptionCode)
+    },
+
+    async renewalProof() {
+      const authority = await ensurePackageAuthority()
+      const hostId = resolveHostId(false)
+      const local = readLocalEntitlement(authority)
+      if (!local) throw fail('host_subscription_inactive', 409)
+      const cred = resolveCredential(hostId, false)
+      const data = await callAuthorityWithRecovery('renewal-proof', hostId, cred, {}, local)
+      const proof = data?.proof
+      if (typeof proof !== 'string' || proof.length > 2048 || !RENEWAL_PROOF_RE.test(proof)) {
+        throw fail('gemini_subscription_invalid_entitlement', 502)
+      }
+      return proof
+    },
+
+    async orders({ limit = 50, offset = 0 } = {}) {
+      const safeLimit = Number.isInteger(limit) && limit >= 1 && limit <= 200 ? limit : 50
+      const safeOffset = Number.isInteger(offset) && offset >= 0 && offset <= 1_000_000 ? offset : 0
+      const hostId = resolveHostId(false)
+      const rawCred = readOptionalFile(credentialFile, 128)?.trim()
+      const cred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+      let local = null
+      try {
+        local = readLocalEntitlement(packageAuthority())
+      } catch {
+        local = null
+      }
+      const data = await callAuthorityWithRecovery(
+        'orders',
+        hostId,
+        cred,
+        { limit: safeLimit, offset: safeOffset },
+        local,
+      )
+      return {
+        host_id: typeof data.host_id === 'string' ? data.host_id : hostId,
+        product: typeof data.product === 'string' ? data.product : CRAG_GEMINI_PRODUCT,
+        orders: Array.isArray(data.orders) ? data.orders : [],
+        vouchers: Array.isArray(data.vouchers) ? data.vouchers : [],
+        total: Number.isSafeInteger(data.total) ? data.total : 0,
+        limit: Number.isSafeInteger(data.limit) ? data.limit : safeLimit,
+        offset: Number.isSafeInteger(data.offset) ? data.offset : safeOffset,
+      }
+    },
+
+    async claimByOrder(orderId) {
+      const trimmed = typeof orderId === 'string' ? orderId.trim() : ''
+      if (!ORDER_ID_RE.test(trimmed)) throw fail('invalid_request', 400)
+      return withLock(async () => {
+        const authority = await ensurePackageAuthority()
+        let hostId = resolveHostId(true)
+        let previous = readLocalEntitlement(authority)
+        let cred = resolveCredential(hostId, true)
+        publishFile(syncMarkerFile, 'pending\n', 0o644)
+        try {
+          let data
+          try {
+            data = await callAuthorityWithRecovery(
+              'claim-by-order',
+              hostId,
+              cred,
+              {
+                order_id: trimmed,
+                issuer_public_key_id: authority.issuerId,
+                payload_key_id: authority.payloadKeyId,
+              },
+              previous,
+            )
+          } catch (error) {
+            if (error?.code !== 'auth_forbidden' || error?.recovery !== 'host_id_collision' || previous) {
+              throw error
+            }
+            hostId = rebuildLocalIdentity()
+            previous = null
+            cred = resolveCredential(hostId, true)
+            publishFile(syncMarkerFile, 'pending\n', 0o644)
+            data = await callAuthority('claim-by-order', hostId, cred, {
+              order_id: trimmed,
+              issuer_public_key_id: authority.issuerId,
+              payload_key_id: authority.payloadKeyId,
+            })
+          }
+          const claims = verifyCragGeminiHostEntitlement(data.entitlement, hostId, authority.publicKey, {
+            allowExpired: true,
+          })
+          if (previous && claims.revision < previous.claims.revision) {
+            throw fail('gemini_subscription_invalid_entitlement', 502)
+          }
+          publishFile(entitlementFile, `${data.entitlement}\n`, 0o644)
+          removeFile(syncMarkerFile)
+          autoBindBackoff.clear()
+          return formatStatus({ hostId, authority, local: { hostId, code: data.entitlement, claims }, remote: data })
+        } catch (error) {
+          if (error?.code !== 'gemini_subscription_authority_unavailable') {
+            removeFile(syncMarkerFile)
+          }
+          throw error
+        }
+      })
+    },
+
+    async migrate(fromHostInput, proofInput) {
+      const trimmed = typeof fromHostInput === 'string' ? fromHostInput.trim().toLowerCase() : ''
+      const fromHostId = HEX64.test(trimmed) ? trimmed : uuidToHostId(trimmed)
+      if (!fromHostId) throw fail('invalid_request', 400)
+      const proofObj =
+        typeof proofInput === 'string'
+          ? { proof: proofInput }
+          : proofInput && typeof proofInput === 'object'
+            ? proofInput
+            : {}
+      const proofBody = {}
+      if (typeof proofObj.proof === 'string' && proofObj.proof.trim()) {
+        const p = proofObj.proof.trim()
+        if (p.startsWith('CRAGR1.')) {
+          proofBody.proof_redemption_code = p
+        } else if (ORDER_ID_RE.test(p)) {
+          proofBody.proof_order_id = p
+        } else {
+          throw fail('invalid_request', 400)
+        }
+      }
+      if (typeof proofObj.proof_order_id === 'string' && proofObj.proof_order_id.trim()) {
+        const oid = proofObj.proof_order_id.trim()
+        if (!ORDER_ID_RE.test(oid)) throw fail('invalid_request', 400)
+        proofBody.proof_order_id = oid
+      }
+      if (typeof proofObj.proof_redemption_code === 'string' && proofObj.proof_redemption_code.trim()) {
+        const code = proofObj.proof_redemption_code.trim()
+        if (!code.startsWith('CRAGR1.')) throw fail('invalid_request', 400)
+        proofBody.proof_redemption_code = code
+      }
+      if (Object.keys(proofBody).length === 0) throw fail('invalid_request', 400)
+
+      return withLock(async () => {
+        const authority = await ensurePackageAuthority()
+        const hostId = resolveHostId(true)
+        if (fromHostId === hostId) throw fail('invalid_request', 400)
+        const previous = readLocalEntitlement(authority)
+        const rawCred = readOptionalFile(credentialFile, 128)?.trim()
+        const existingCred = rawCred && validVoucher(`CRAGR1.${rawCred}`) ? rawCred : null
+        const destCred = existingCred ?? resolveCredential(hostId, true)
+        const data = await callAuthorityWithRecovery(
+          'migrate',
+          hostId,
+          destCred,
+          {
+            from_host_id: fromHostId,
+            to_host_id: hostId,
+            ...proofBody,
+          },
+          previous,
+        )
+        let local = previous
+        let remote = null
+        if (typeof data?.rights?.entitlement === 'string' && data.rights.entitlement.trim()) {
+          const trimmedEnt = data.rights.entitlement.trim()
+          const nextClaims = verifyCragGeminiHostEntitlement(trimmedEnt, hostId, authority.publicKey, {
+            allowExpired: true,
+          })
+          if (previous && nextClaims.revision < previous.claims.revision) {
+            throw fail('gemini_subscription_invalid_entitlement', 502)
+          }
+          publishFile(entitlementFile, `${trimmedEnt}\n`, 0o644)
+          removeFile(syncMarkerFile)
+          autoBindBackoff.clear()
+          local = { hostId, code: trimmedEnt, claims: nextClaims }
+          remote = data.rights
+        }
+        return {
+          from_host_id: typeof data.from_host_id === 'string' ? data.from_host_id : fromHostId,
+          to_host_id: typeof data.to_host_id === 'string' ? data.to_host_id : hostId,
+          migrated_vouchers: Number.isSafeInteger(data.migrated_vouchers) ? data.migrated_vouchers : 0,
+          migrated_orders: Number.isSafeInteger(data.migrated_orders) ? data.migrated_orders : 0,
+          status: formatStatus({ hostId, authority, local, remote }),
+        }
+      })
+    },
+
+    async rebuildIdentity() {
+      return withLock(async () => {
+        const nextHostId = rebuildLocalIdentity()
+        let authority = null
+        try {
+          authority = packageAuthority()
+        } catch {
+          authority = null
+        }
+        return formatStatus({ hostId: nextHostId, authority, local: null })
+      })
+    },
+
     async upgrade() {
       return withLock(async () => {
-        const authority = packageAuthority()
+        const authority = await ensurePackageAuthority()
         const hostId = resolveHostId(false)
         const cred = resolveCredential(hostId, false)
         const previous = readLocalEntitlement(authority)
@@ -746,7 +1289,7 @@ export function createGeminiCragSubscription({
       return withLock(async () => {
         const env = await callHost('get', { id: envId })
         if (env?.auth_method === 'api_key') throw fail('gemini_subscription_oauth_only', 409)
-        const authority = packageAuthority()
+        const authority = await ensurePackageAuthority()
         const hostId = resolveHostId(false)
         const local = readLocalEntitlement(authority)
         if (!local) throw fail('gemini_subscription_not_active', 409)
@@ -758,11 +1301,22 @@ export function createGeminiCragSubscription({
 
         publishFile(syncMarkerFile, 'pending\n', 0o644)
         try {
-          const bound = await callAuthority('bind', hostId, cred, {
+          const supportsWrapV2 = await probeSupportsWrapV2()
+          const bindOptions = supportsWrapV2 ? { extraHeaders: { 'x-crag-wrap': '2' } } : {}
+          const request = {
             machine_code: machineCode,
             issuer_public_key_id: authority.issuerId,
             payload_key_id: authority.payloadKeyId,
-          })
+          }
+          let bound
+          try {
+            bound = await callAuthority('bind', hostId, cred, request, bindOptions)
+          } catch (error) {
+            if (error?.code !== 'payload_key_conflict' && error?.code !== 'host_binding_conflict') {
+              throw error
+            }
+            bound = await callAuthority('bind', hostId, cred, { ...request, reissue: true }, bindOptions)
+          }
           const nextClaims = verifyCragGeminiHostEntitlement(bound.entitlement, hostId, authority.publicKey)
           if (nextClaims.revision < local.claims.revision) {
             throw fail('gemini_subscription_invalid_entitlement', 502)
@@ -951,13 +1505,27 @@ export function createGeminiCragSubscription({
       if (lic?.valid === true) {
         return { ok: true, seat_required: true, seat: lic.seat ?? null }
       }
-      const code =
-        typeof lic?.code === 'string' && Object.hasOwn(GEMINI_LICENSE_MESSAGES, lic.code)
-          ? lic.code
-          : 'license_required'
+      const licCode = typeof lic?.code === 'string' ? lic.code : null
+      if (licCode && GEMINI_HOST_RESOURCE_ERROR_CODES.has(licCode)) {
+        return {
+          ok: false,
+          status: 503,
+          code: licCode,
+          message: GEMINI_HOST_RESOURCE_MESSAGES[licCode],
+        }
+      }
+      if (licCode && GEMINI_SANDBOX_ERROR_CODES.has(licCode)) {
+        return {
+          ok: false,
+          status: 503,
+          code: licCode,
+          message: GEMINI_SANDBOX_MESSAGES[licCode],
+        }
+      }
+      const code = licCode && Object.hasOwn(GEMINI_LICENSE_MESSAGES, licCode) ? licCode : 'license_required'
       return {
         ok: false,
-        status: 403,
+        status: code === 'gemini_subscription_sync_pending' ? 503 : 403,
         code,
         message: GEMINI_LICENSE_MESSAGES[code],
       }

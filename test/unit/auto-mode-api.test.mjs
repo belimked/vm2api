@@ -82,13 +82,11 @@ test('API classifier backend preserves contract, rejects model substitution and 
   const run = () =>
     runApiInference({
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-          upstream_model: selectedModel,
-          key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
+      picked: {
+        ok: true,
+        endpoint: { id: 'fixture', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+        upstream_model: selectedModel,
+        key: { id: 'fixture', api_key: 'fixture-key' },
       },
       store: {},
       inbound: input,
@@ -190,24 +188,23 @@ test('native Anthropic API backend forwards safeguards and caller protocol heade
   const common = {
     req,
     cfg: { paths: { data: temp } },
-    scheduler: {
-      pick: () => ({
-        ok: true,
-        endpoint: {
-          id: 'fixture',
-          kind: 'claude',
-          protocol: 'anthropic',
-          base_url: 'https://fixture.invalid',
-          headers: { 'Anthropic-Beta': 'endpoint-default' },
-        },
-        upstream_model: body.model,
-        key: { id: 'fixture', api_key: 'fixture-key' },
-      }),
+    picked: {
+      ok: true,
+      endpoint: {
+        id: 'fixture',
+        kind: 'claude',
+        protocol: 'anthropic',
+        base_url: 'https://fixture.invalid',
+        headers: { 'Anthropic-Beta': 'endpoint-default' },
+      },
+      upstream_model: body.model,
+      key: { id: 'fixture', api_key: 'fixture-key' },
     },
     store: {},
     protocol: 'anthropic.messages',
     inbound: body,
     convertedBody: converted,
+    officialTraffic: true,
     converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
     timeoutMs: 3000,
   }
@@ -273,25 +270,24 @@ test('native Anthropic API backend keeps endpoint headers and applies the 1M pol
         },
       },
       cfg: { paths: { data: temp } },
-      scheduler: {
-        pick: () => ({
-          ok: true,
-          endpoint: {
-            id: 'fixture',
-            kind: 'custom',
-            protocol: 'anthropic',
-            auth_scheme: 'bearer',
-            base_url: 'https://fixture.invalid',
-            headers: endpointHeaders,
-          },
-          upstream_model: model,
-          key: { id: 'fixture', api_key: 'fixture-key' },
-        }),
+      picked: {
+        ok: true,
+        endpoint: {
+          id: 'fixture',
+          kind: 'custom',
+          protocol: 'anthropic',
+          auth_scheme: 'bearer',
+          base_url: 'https://fixture.invalid',
+          headers: endpointHeaders,
+        },
+        upstream_model: model,
+        key: { id: 'fixture', api_key: 'fixture-key' },
       },
       store: {},
       protocol: 'anthropic.messages',
       inbound: body,
       convertedBody: toClaudeMessages('anthropic.messages', body, { rewrite: false }).claude,
+      officialTraffic: true,
       converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
       clientStream: false,
       timeoutMs: 3000,

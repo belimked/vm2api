@@ -2,12 +2,19 @@ import {
   memo,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
 } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
+import {
+  geminiQuotaLabel,
+  geminiEvidenceDetail,
+  geminiBusinessEvidenceValid,
+} from '@/lib/gemini-account-status'
 import {
   geminiAccountStatus,
   geminiEligibilityNotice,
@@ -25,7 +32,10 @@ import {
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
+import { Checkbox } from '@/components/ui/checkbox'
 import { StatusMark } from '@/components/status-mark'
+import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
+import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import {
   SchedulableSwitch,
@@ -61,11 +71,15 @@ const TIER_VARS: Record<string, CSSProperties> = {
     '--tc': 'var(--tier-codex-solid)',
     '--tf': 'var(--tier-codex-fg)',
   } as CSSProperties,
+  gemini: {
+    '--tc': 'var(--tier-gemini-solid)',
+    '--tf': 'var(--tier-gemini-fg)',
+  } as CSSProperties,
 }
 
 /** 不可调度里需要换票的原因（其余走「恢复服务」）。 */
 const CREDENTIAL_DEATH =
-  /^(oauth_|no_credential$|credential_|organization_disabled$)/
+  /^(oauth_|no_credential$|credential_|organization_disabled$|account_missing$|account_disabled$)/
 
 /** 等级只占左沿一截色标与徽标，不再整卡染色——机架是一块底，等级是标签。 */
 export function tierStyle(vm: Vm): CSSProperties | undefined {
@@ -122,7 +136,7 @@ export function BladeControls({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
-      {vm.gemini ? null : <SchedulableSwitch {...vmSchedulableProps(vm)} />}
+      <SchedulableSwitch {...vmSchedulableProps(vm)} />
       <VmActionMenu vm={vm} />
     </div>
   )
@@ -148,29 +162,60 @@ export function GeminiSlotStatus({
   const notice = geminiEligibilityNotice(environment.account, lastInference)
   const failed =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorLabel(lastInference.error_code)
+      ? geminiInferenceErrorLabel(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
   const failureAction =
     lastInference?.state === 'failed'
-      ? geminiInferenceErrorAction(lastInference.error_code)
+      ? geminiInferenceErrorAction(
+          lastInference.error_code,
+          lastInference.upstream_reason
+        )
       : null
-  const at = lastInference?.finished_at ?? lastInference?.started_at
-  const age = at ? fmtAgo(at) || at : ''
-  const run = lastInference
-    ? [lastInference.model, age].filter(Boolean).join(' · ')
+  const business = geminiBusinessEvidenceValid(environment)
+    ? environment.last_business_success
     : null
-  // 只露出一条警示：资格提示优先，其次最近一次失败原因。
-  const warn = notice?.label ?? failed
+  const at =
+    business?.finished_at ??
+    lastInference?.finished_at ??
+    lastInference?.started_at
+  const age = at ? fmtAgo(at) || at : ''
+  const run = business
+    ? ['业务', business.model, age].filter(Boolean).join(' · ')
+    : lastInference
+      ? [lastInference.model, age].filter(Boolean).join(' · ')
+      : null
+  // 只露出一条警示：阻断型资格提示优先，其次最近一次失败原因；参考性核验链接不覆盖正常状态。
+  const blockingNotice = notice && !notice.advisory ? notice : null
+  const warn = blockingNotice?.label ?? failed
   const aside = blocker ? authorization.text : modelsLabel
   const title = [
+    status.tone.text,
     authorization.text,
+    status.accountCheck,
     modelsLabel,
     blocker ??
       (environment.auth_state === 'authorized' ? '候选条件已满足' : null),
+    environment.schedulable === false ? '已手动关闭调度' : null,
+    environment.restriction?.text
+      ? `当前受限：${environment.restriction.text}`
+      : null,
     notice ? `${notice.label}：${notice.action}` : null,
     [inference.text, run, failed].filter(Boolean).join(' · '),
     failureAction,
-    '仅显示最近一次宿主推理，不代表公共 API 端到端验证',
+    geminiEvidenceDetail(environment),
+    geminiQuotaLabel(environment),
+    environment.quota_status?.exhausted_models.join('、'),
+    environment.quota_status?.checked_at
+      ? `额度更新时间：${environment.quota_status.checked_at}`
+      : null,
+    environment.quota_status?.reset_at
+      ? `最早已知额度恢复时间：${environment.quota_status.reset_at}`
+      : null,
+    '授权检查、模型发现与推理完成是不同证据；额度按账号启用模型汇总，API Key 限制另计',
+    '5H/7D 百分比是最紧张窗口的已用比例，不代表整个账号额度',
   ]
     .filter(Boolean)
     .join('\n')
@@ -192,7 +237,7 @@ export function GeminiSlotStatus({
         title={title}
       >
         <StatusMark tone={status.tone} className='font-semibold' />
-        {note(warn ?? run ?? aside)}
+        {note(warn ?? geminiQuotaLabel(environment) ?? run ?? aside)}
       </span>
     )
   }
@@ -206,13 +251,13 @@ export function GeminiSlotStatus({
         <StatusMark variant='pill' tone={status.tone} />
         {note(aside, 'shrink-0')}
       </span>
-      {note(warn ?? run ?? inference.text)}
+      {note(warn ?? geminiQuotaLabel(environment) ?? run ?? inference.text)}
     </span>
   )
 }
 
 /**
- * 席位容量：一条按「已用 / 设置上限」缩放的定宽条。
+ * 执行位容量：一条按「已用 / 设置上限」缩放的定宽条。
  * 已用只含正在跑的请求，以及已排在这台 VM 上的后续请求。对话结束即释放。
  * 悬浮列出实际占着槽的 session。上限可设到 20，容量条宽度与上限无关。
  */
@@ -224,18 +269,19 @@ export function VmSeats({
   compact?: boolean
 }) {
   if (vm.seats_max == null) return null
+  if (vm.gemini && vm.seats_used == null)
+    return <span title='控制面在途请求数未知'>在途 —/{vm.seats_max}</span>
   const used = Number(vm.seats_used) || 0
   const max = Number(vm.seats_max) || 0
-  const grace = Math.min(used, Number(vm.seats_grace) || 0)
   const queued = Number(vm.queue_depth) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
-  const active = share(used - grace)
+  const active = share(used)
   return (
     <span
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
       title={seatTitle(vm)}
     >
-      {compact ? null : <span>席位</span>}
+      {compact ? null : <span>{vm.gemini ? '在途' : '执行位'}</span>}
       <span
         aria-hidden='true'
         className={cn(
@@ -246,10 +292,6 @@ export function VmSeats({
         <i
           className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
           style={{ width: `${active}%` }}
-        />
-        <i
-          className='absolute inset-y-0 bg-primary/35'
-          style={{ left: `${active}%`, width: `${share(grace)}%` }}
         />
       </span>
       <span className='tabular-nums'>
@@ -353,6 +395,76 @@ export function BladeCallout({
   const actions = useVmActions()
   const perms = useVmPerms()
   const canCred = perms.credential
+  if (vm.gemini) {
+    const env = vm.gemini
+    const status = geminiAccountStatus(env, vm.unschedulable_text)
+    if (state === 'dead') {
+      const title = status.blocker || status.authorization.text
+      const needsModels =
+        env.auth_state === 'authorized' &&
+        (env.models_discovered !== true || !env.models.length)
+      return (
+        <Callout
+          tone='bad'
+          title={title}
+          action={
+            <CalloutAction
+              icon={needsModels ? <Download /> : <Link2 />}
+              onClick={() => actions.openDetail(vm)}
+            >
+              {env.auth_state === 'reauth_required'
+                ? '重新授权'
+                : needsModels
+                  ? '去拉取模型'
+                  : '管理环境'}
+            </CalloutAction>
+          }
+        >
+          {status.authorization.text !== title ? (
+            <span className='truncate font-mono text-[11.5px] opacity-90'>
+              {status.authorization.text}
+            </span>
+          ) : null}
+          {lifeLine(vm, accounts)}
+        </Callout>
+      )
+    }
+    if (state === 'vacant') {
+      return (
+        <Callout
+          tone='none'
+          title={status.authorization.text}
+          action={
+            <CalloutAction
+              icon={<Link2 />}
+              onClick={() => actions.openDetail(vm)}
+            >
+              {env.auth_method === 'api_key' ? '配置密钥' : '去授权'}
+            </CalloutAction>
+          }
+        >
+          <span>完成授权并拉取模型后即可参与调度。</span>
+        </Callout>
+      )
+    }
+    return (
+      <Callout
+        tone='caution'
+        title='额度未探测'
+        action={
+          <CalloutAction
+            icon={<RefreshCw />}
+            onClick={() => actions.refreshToken(vm)}
+          >
+            刷新并探测
+          </CalloutAction>
+        }
+      >
+        <span>未探测的槽不计入可用余量。</span>
+        {lifeLine(vm, accounts)}
+      </Callout>
+    )
+  }
   if (state === 'dead') {
     const failed = vmFailedAt(vm)
     const ago = failed ? fmtAgo(new Date(failed).toISOString()) : ''
@@ -451,10 +563,20 @@ function BladeUsage({
   accounts?: UsageAccountRow[]
   now: number
 }) {
+  const isGeminiApiKey = vm.gemini?.auth_method === 'api_key'
   return (
     <div className='@container grid min-w-0 content-start gap-1.5'>
       <div className='grid min-w-0 gap-x-3 gap-y-2 @min-[24rem]:grid-cols-[minmax(0,1fr)_auto]'>
-        <VmUsageWindows vm={vm} now={now} quiet />
+        {isGeminiApiKey ? (
+          <div className='grid min-w-0 content-center gap-1 text-xs text-muted-foreground'>
+            <span className='font-medium text-foreground'>
+              API Key 按量计费
+            </span>
+            <span>无 Antigravity 订阅窗口</span>
+          </div>
+        ) : (
+          <VmUsageWindows vm={vm} now={now} quiet />
+        )}
         <VmCostLedger
           vm={vm}
           accounts={accounts}
@@ -483,21 +605,48 @@ export const VmBlade = memo(function VmBlade({
   accounts,
   size,
   now,
+  selected = false,
+  onToggleSelect,
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   size: Exclude<RackSize, 's'>
   now: number
+  selected?: boolean
+  onToggleSelect?: (shiftKey: boolean) => void
 }) {
   const open = useOpenOnKey(vm)
+  const actions = useVmActions()
+  const me = useQuery(meQueryOptions())
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
   const state = bladeState(vm)
   const large = size === 'l'
   const restricted = zoneOf(vm) === 'restricted'
+  const cardInteract = onToggleSelect
+    ? {
+        onClick: (e: MouseEvent<HTMLElement>) => {
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+          if (e.target !== e.currentTarget) return
+          if (e.key !== 'Enter' && e.key !== ' ') return
+          e.preventDefault()
+          onToggleSelect(e.shiftKey)
+        },
+      }
+    : open
   return (
     <article
       role='button'
       tabIndex={0}
-      aria-label={`查看 ${vm.id} 详情`}
+      aria-label={
+        onToggleSelect
+          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
+          : `查看 ${vm.id} 详情`
+      }
+      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
         'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] rounded-[10px] shadow-[inset_0_0_0_1px_var(--hairline)] transition-[background-color,box-shadow] duration-150 ease-out hover:bg-muted hover:shadow-[inset_0_0_0_1px_var(--border)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
@@ -506,15 +655,54 @@ export const VmBlade = memo(function VmBlade({
           ? 'gap-2.5 px-3 ps-3.5 pt-3 pb-2'
           : 'gap-2 px-2.5 ps-3 pt-2.5 pb-1.5',
         BLADE_STATE_CLASS[state],
-        zoneOf(vm) === 'off' && 'opacity-80'
+        zoneOf(vm) === 'off' && 'opacity-80',
+        selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...open}
+      {...cardInteract}
     >
-      <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5'>
-        <div className='col-span-2 min-w-0'>
+      <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
+        <div
+          className={cn(
+            'min-w-0',
+            onToggleSelect ? 'col-span-1' : 'col-span-2'
+          )}
+        >
           <VmAccountIdentity vm={vm} />
         </div>
-        {restricted && state !== 'dead' ? (
+        {onToggleSelect ? (
+          <span
+            className='shrink-0 self-start pt-0.5'
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <Checkbox
+              checked={selected}
+              tabIndex={-1}
+              aria-label={`选择 ${vm.name || vm.id}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect(e.shiftKey)
+              }}
+            />
+          </span>
+        ) : null}
+        <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <GeminiMockBadge vm={vm} />
+          <SupplierBadge
+            vm={vm}
+            showUntagged={isAfoMode}
+            onClick={
+              actions.openSupplierTag
+                ? () => actions.openSupplierTag?.(vm)
+                : undefined
+            }
+          />
+        </div>
+        {vm.gemini ? (
+          <div className='col-span-2 min-w-0'>
+            <GeminiSlotStatus vm={vm} />
+          </div>
+        ) : restricted && state !== 'dead' ? (
           <StatusMark
             variant='pill'
             className='col-span-2 justify-self-start'
@@ -526,9 +714,7 @@ export const VmBlade = memo(function VmBlade({
         ) : null}
       </div>
       <ProxyChip vm={vm} className='min-w-0 justify-self-start' />
-      {vm.gemini ? (
-        <GeminiSlotStatus vm={vm} />
-      ) : state === 'live' ? (
+      {state === 'live' || (vm.gemini && state === 'unprobed') ? (
         <BladeUsage vm={vm} accounts={accounts} now={now} />
       ) : state === 'unprobed' ? (
         <div className='grid min-w-0 content-start gap-1.5'>

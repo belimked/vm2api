@@ -2,12 +2,15 @@ import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
   SESSION_IDLE_TTL_SECONDS_MIN,
+  TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS,
 } from '@/types/panel-routing'
 import {
   Brain,
   Check,
   Clock3,
   Database,
+  History,
+  KeyRound,
   Scaling,
   ShieldCheck,
 } from 'lucide-react'
@@ -15,16 +18,20 @@ import {
   cacheTtlFromCompat,
   detectProxiedOfficialCcFromCompat,
 } from '@/lib/cache-breakpoints'
-import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { OutboundReference } from './outbound-reference'
 import {
   cchEnabledFromCompat,
   ccEntrypointFromCompat,
+  cragDropForeignThinkingFromCompat,
+  cragDropForeignThinkingToCompat,
+  preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
+  toolResultPruneCacheMibFromCompat,
 } from './protocol-authority'
 import { ChipGroup, PaneSection, StepperSetting } from './scheduler-controls'
 
@@ -35,15 +42,15 @@ const BLOCKABLE_CLIENTS: [string, string, string][] = [
   ['openclaw', 'OpenClaw', 'system 自述 OpenClaw 或带 mcp__openclaw__ 工具'],
 ]
 
-/** Mirrors `hasClaudeCodeClientHeaders` + body checks in src/lib/identity/claude-code-only.mjs. */
+/** Mirrors `verifyOfficialClaudeCode` in src/lib/identity/official-cc-verifier.mjs. */
 const CLAUDE_CODE_FINGERPRINT: [string, string][] = [
-  ['UA', 'claude-cli/x.y.z'],
-  ['x-app', 'cli'],
-  ['anthropic-beta', 'claude-code-20250219'],
-  ['Stainless SDK', 'x-stainless-lang: js'],
-  ['会话头', '= user_id.session_id'],
-  ['system', '官方计费块 / 身份行'],
-  ['计费块', 'cc_version = UA 版本'],
+  ['UA 语法', 'claude-cli/x.y.z (external, <ep>)'],
+  ['请求头', 'x-app + 8 项 Stainless JS + browser-access'],
+  ['会话与身份', '非零 64-hex device_id + UUIDv4 session_id'],
+  ['anthropic-beta', 'claude-code-20250219（辅助子类型除外）'],
+  ['计费块', '首块锚定 fp3 摘要一致、拒绝 cch=00000'],
+  ['工具白名单', '区分大小写官方 PascalCase / mcp__'],
+  ['system 与克隆', '官方身份前缀，排除第三方仿冒/克隆'],
 ]
 
 function autoCompactWindowValue(value: unknown) {
@@ -56,18 +63,33 @@ function autoCompactWindowValue(value: unknown) {
 export function ProtocolPane({
   compat,
   inference,
+  oauth,
   onCompatChange,
   onInferenceChange,
+  onOauthChange,
 }: {
   compat: Block
   inference: Block
+  oauth: Block
   onCompatChange: (next: Block) => void
   onInferenceChange: (patch: Block) => void
+  onOauthChange: (next: Block) => void
 }) {
   const strict = compat.claude_code_only === true
+  const captchaSolver =
+    oauth.captcha_solver &&
+    typeof oauth.captcha_solver === 'object' &&
+    !Array.isArray(oauth.captcha_solver)
+      ? (oauth.captcha_solver as Block)
+      : {}
+  const clearCaptchaSolver = captchaSolver.clear_client_key === true
+  const captchaKeySet =
+    captchaSolver.client_key_set === true && !clearCaptchaSolver
   const countTokens = compat.count_tokens === true
   const relay = detectProxiedOfficialCcFromCompat(compat)
   const cch = cchEnabledFromCompat(compat)
+  const preservePrunedTools = preservePrunedToolResultsFromCompat(compat)
+  const toolPruneCacheMib = toolResultPruneCacheMibFromCompat(compat)
   const blockedClients =
     compat.blocked_clients &&
     typeof compat.blocked_clients === 'object' &&
@@ -107,7 +129,7 @@ export function ProtocolPane({
             label='识别中转来的官方 Claude Code'
             desc={
               relay
-                ? 'UA 被改写但系统里有官方计费块的请求按官方处理，准入也放行。计费块被丢掉时，还要官方 system 和合法 user_id。'
+                ? 'UA 被改写时须通过锚定计费块 fp3 校验（拒绝 cch=00000）、官方 system、官方工具白名单与克隆排除；非桌面/SDK 入口或计费块缺失时还需非零 user_id。'
                 : '已关：只认直连 Claude Code，中转流量按第三方处理。'
             }
           >
@@ -123,7 +145,7 @@ export function ProtocolPane({
             label='官方 Claude Code 家族透传'
             desc={
               compat.official_cc_passthrough === true
-                ? '开：直连和被识别为中转的官方家族保留入站 system，不套用当前提示词档。'
+                ? '开：通过严格官方校验的直连与中转请求保留入站 system，不套用当前提示词档；含外来 system 块或非官方工具时不透传。'
                 : '关：官方家族也套用协议里的 system 档。打开后才透传。'
             }
           >
@@ -177,23 +199,17 @@ export function ProtocolPane({
             />
           </SettingRow>
         </div>
-        <div
-          className={cn(
-            'space-y-3 pt-3 transition-opacity duration-200',
-            !strict && 'opacity-55'
-          )}
-        >
+        <div className='space-y-3 pt-3'>
           <p className='text-xs text-muted-foreground'>
-            {strict ? '直连放行须同时满足' : '开启后直连放行须同时满足'}
+            {strict
+              ? '官方流量判定、官方透传与「仅允许 Claude Code」共用同一套严格校验，直连须同时满足'
+              : '官方流量判定与官方透传始终执行严格校验（开启「仅允许 Claude Code」后同样适用），直连须同时满足'}
           </p>
           <ul className='grid gap-x-4 gap-y-1.5 sm:grid-cols-2'>
             {CLAUDE_CODE_FINGERPRINT.map(([name, value]) => (
               <li key={name} className='flex min-w-0 items-start gap-2 text-xs'>
                 <Check
-                  className={cn(
-                    'mt-0.5 size-3.5 shrink-0',
-                    strict ? 'text-primary' : 'text-muted-foreground'
-                  )}
+                  className='mt-0.5 size-3.5 shrink-0 text-primary'
                   aria-hidden
                 />
                 <span className='min-w-0'>
@@ -206,8 +222,10 @@ export function ProtocolPane({
             ))}
           </ul>
           <p className='text-xs leading-5 text-muted-foreground'>
-            OpenAI 格式入口与健康探测一律拒绝。count_tokens 只验请求头；CLI
-            自身的 quota 探测须是固定原样。面板测试与内部探测不受影响。
+            未通过校验的伪装请求按第三方处理（system 搬移、工具名加 mcp__
+            前缀，开启「仅允许 Claude Code」时直接 403）。OpenAI
+            格式入口与健康探测不判官方；count_tokens 与 CLI quota
+            探测须符合固定官方形态。面板测试与内部探测不受影响。
           </p>
         </div>
       </PaneSection>
@@ -236,13 +254,61 @@ export function ProtocolPane({
         </p>
       </PaneSection>
       <PaneSection
+        icon={History}
+        title='工具调用历史'
+        desc='槽位推理下在控制面进程内缓存已验证的工具结果原文，避免 DSH 裁剪旧工具输出导致上游缓存失效。API 直连不启用，重启后从自然成功请求重新建立基线。'
+        aside={
+          <Badge variant={preservePrunedTools ? 'default' : 'secondary'}>
+            {preservePrunedTools ? `已开 · ${toolPruneCacheMib} MiB` : '已关'}
+          </Badge>
+        }
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='保护被裁剪的工具调用历史'
+            desc={
+              preservePrunedTools
+                ? '开：在同认证密钥、同 DSH 会话、同模型与完整历史前缀内，精确还原被 middle-pruned 裁剪的旧工具结果原文。'
+                : '已关：原样转发调用方裁剪后的工具结果历史，不写入进程内原文缓存。'
+            }
+          >
+            <Switch
+              checked={preservePrunedTools}
+              onCheckedChange={(on) =>
+                onCompatChange({ ...compat, preserve_pruned_tool_results: on })
+              }
+              aria-label='保护被裁剪的工具调用历史'
+            />
+          </SettingRow>
+          <SettingRow
+            label='历史缓存上限'
+            desc='控制面进程内保存工具调用历史原文的总内存预算（默认 32 MiB；单会话上限 2 MiB，单工具文本 256 KiB，TTL 1 小时）。保存后热生效，无需重启控制面。'
+          >
+            <ChipGroup
+              label='历史缓存上限'
+              value={String(toolPruneCacheMib)}
+              options={TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS.map((mib) => [
+                String(mib),
+                `${mib} MiB`,
+              ])}
+              onChange={(value) =>
+                onCompatChange({
+                  ...compat,
+                  tool_result_prune_cache_mib: Number(value),
+                })
+              }
+            />
+          </SettingRow>
+        </div>
+      </PaneSection>
+      <PaneSection
         icon={Database}
         title='出站入口'
         desc='billing 的 cc_entrypoint 和出站 UA 用同一个值。调用方自带的 billing 不改。'
       >
         <SettingRow
           label='cc_entrypoint'
-          desc='保存后写入各 Claude 槽 kernel.json，cli-node 下次请求读取。'
+          desc='仅作用于 cli-node / cli-hop 请求头改写（完整 CRAG v2 原生 CLI 槽不使用该覆盖）。保存后写入各 Claude 槽 kernel.json，cli-node 下次请求读取。'
         >
           <ChipGroup
             label='cc_entrypoint'
@@ -281,6 +347,34 @@ export function ProtocolPane({
             aria-label='隐藏的 thinking 改为返回摘要'
           />
         </SettingRow>
+        <SettingRow
+          label='CRAG 丢弃外来 thinking'
+          desc={
+            cragDropForeignThinkingFromCompat(compat) === 'all'
+              ? '全部：不是本账号签发的块都丢（含签名无记录的）。签名记录不完整时（清库、记录开始前的老会话）会误丢本账号 thinking 并让提示缓存失效。'
+              : cragDropForeignThinkingFromCompat(compat) === 'foreign_only'
+                ? '仅他账号：只丢明确记在别账号名下的块；签名无记录的保留，换槽后不必先撞一次签名 400。'
+                : '关：原样重放调用方历史，等上游回 thinking 签名 400 再修。'
+          }
+        >
+          <ChipGroup
+            label='CRAG 丢弃外来 thinking'
+            value={cragDropForeignThinkingFromCompat(compat)}
+            options={[
+              ['off', '关'],
+              ['foreign_only', '仅他账号'],
+              ['all', '全部'],
+            ]}
+            onChange={(mode) =>
+              onCompatChange({
+                ...compat,
+                crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
+                  mode as 'off' | 'foreign_only' | 'all'
+                ),
+              })
+            }
+          />
+        </SettingRow>
       </PaneSection>
       <PaneSection
         icon={Scaling}
@@ -289,7 +383,7 @@ export function ProtocolPane({
       >
         <SettingRow
           label='窗口'
-          desc='跟随模型时，Opus / Sonnet / Haiku 5.x 使用 1M，其余模型使用 200K。'
+          desc='跟随模型时，以模型目录（model catalog）中各模型的默认上下文窗口为准（含默认 1M 的 4.6 / 4.7 / 5.x / Fable / Mythos 等模型）。'
         >
           <ChipGroup
             label='Auto compact 窗口'
@@ -312,14 +406,14 @@ export function ProtocolPane({
       <PaneSection
         icon={Clock3}
         title='CCH 统一附加'
-        desc='出站 billing 的 cch。开启后缺失也补，不区分试用或订阅。'
+        desc='仅作用于 cli-node / cli-hop 出站 billing 的 cch 改写（完整 CRAG v2 槽由原生 CLI 自行生成）。开启后缺失也补，不区分试用或订阅。'
       >
         <SettingRow
           label='强制附加 CCH'
           desc={
             cch
-              ? '开：出站补齐 cch；试用号缺失也写。保存后热写入各槽 kernel.json，不重启 CLI。'
-              : '关：固定发送 cch=00000;（5 个 0），不计算摘要。'
+              ? '开：cli-node / cli-hop 出站补齐 cch；试用号缺失也写。保存后热写入各槽 kernel.json，不重启 CLI。'
+              : '关：cli-node / cli-hop 固定发送 cch=00000;（5 个 0），不计算摘要。'
           }
         >
           <Switch
@@ -334,12 +428,12 @@ export function ProtocolPane({
       <PaneSection
         icon={Clock3}
         title='原生 sticky 槽'
-        desc='kernel 里 CLI 槽空闲回收。不是流空闲超时，也不是粘性页的账号绑定 TTL。'
+        desc='仅控制 cli-node / cli-hop 原生 CLI 槽的空闲进程回收（完整 CRAG v2 槽不按此项回收空闲会话）。不是流空闲超时，也不是粘性页的账号绑定 TTL。'
       >
         <StepperSetting
           id='inference-session-idle-ttl'
           label='槽空闲超时'
-          desc='从最后一次任务完成开始计时，活动请求不回收。保存后热生效，不重启内核。'
+          desc='从最后一次任务完成开始计时，活动请求不回收；完整 CRAG v2 槽不按此项回收。保存后热生效，不重启内核。'
           value={sessionIdleTtlFromInference(inference)}
           min={SESSION_IDLE_TTL_SECONDS_MIN}
           max={SESSION_IDLE_TTL_SECONDS_MAX}
@@ -349,6 +443,93 @@ export function ProtocolPane({
             onInferenceChange({ session_idle_ttl_seconds: value })
           }
         />
+      </PaneSection>
+      <PaneSection
+        icon={KeyRound}
+        title='Setup Token hCaptcha'
+        desc='可选 YesCaptcha 兼容服务。仅换票遇到 missing_client_attestation 时解码，并用同一 PKCE/state 重试一次；普通 OAuth 和其他错误不调用。'
+        aside={
+          <Badge variant={captchaKeySet ? 'default' : 'secondary'}>
+            {captchaKeySet ? '已配置' : '未配置'}
+          </Badge>
+        }
+      >
+        <div className='divide-y'>
+          <SettingRow
+            label='解码服务 URL'
+            desc='服务根地址，helper 分别请求 /createTask 和 /getTaskResult；单次挑战最多等待 120 秒。'
+          >
+            <Input
+              aria-label='hCaptcha 解码服务 URL'
+              className='w-full min-w-56 sm:w-80'
+              type='url'
+              placeholder='https://solver.example'
+              disabled={clearCaptchaSolver}
+              value={String(captchaSolver.base_url || '')}
+              onChange={(event) =>
+                onOauthChange({
+                  ...oauth,
+                  captcha_solver: {
+                    ...captchaSolver,
+                    base_url: event.target.value,
+                  },
+                })
+              }
+            />
+          </SettingRow>
+          <SettingRow
+            label='解码服务 client key'
+            desc={
+              captchaKeySet
+                ? '已保存；留空保留现有 key，输入新值则替换。管理 API 不回显明文。'
+                : '仅在缺少 client attestation 时使用；保存后不再回显。'
+            }
+          >
+            <Input
+              aria-label='hCaptcha 解码服务 client key'
+              className='w-full min-w-56 sm:w-80'
+              type='password'
+              autoComplete='new-password'
+              placeholder={
+                captchaKeySet ? '已保存，留空不改' : 'YesCaptcha client key'
+              }
+              disabled={clearCaptchaSolver}
+              value={String(captchaSolver.client_key || '')}
+              onChange={(event) =>
+                onOauthChange({
+                  ...oauth,
+                  captcha_solver: {
+                    ...captchaSolver,
+                    client_key: event.target.value,
+                  },
+                })
+              }
+            />
+          </SettingRow>
+          {captchaKeySet || captchaSolver.base_url || clearCaptchaSolver ? (
+            <SettingRow
+              label='停用并清除解码配置'
+              desc='同时清空 URL 和已保存 key；未配置时缺少 attestation 仍返回原错误。'
+            >
+              <Switch
+                checked={clearCaptchaSolver}
+                aria-label='停用并清除 hCaptcha 解码配置'
+                onCheckedChange={(clear) =>
+                  onOauthChange({
+                    ...oauth,
+                    captcha_solver: {
+                      ...captchaSolver,
+                      base_url: clear ? '' : captchaSolver.base_url,
+                      client_key: '',
+                      client_key_set: clear ? false : captchaKeySet,
+                      clear_client_key: clear,
+                    },
+                  })
+                }
+              />
+            </SettingRow>
+          ) : null}
+        </div>
       </PaneSection>
       <OutboundReference />
     </div>

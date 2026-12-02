@@ -1,18 +1,79 @@
-import { test, beforeEach, afterEach } from 'node:test'
+import { test, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
 import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
-import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { gatewayModelCatalog } from '../../src/lib/protocol/models.mjs'
+import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
+
+function resolveSchedulerBin() {
+  for (const candidate of [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+    '/tmp/vm2api-sched-target/release/kin-scheduler',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+let sharedSchedRoot = null
+let sharedSchedulerRuntime = null
+let imgReqSeq = 0
+
+async function syncProjectVms() {
+  await sharedSchedulerRuntime.syncConfigNow('codex_images_test')
+  await sharedSchedulerRuntime.pushTelemetryNow()
+  if (root) {
+    for (const vm of listVms(root)) {
+      await sharedSchedulerRuntime.unrestNode(formatNodeKey('codex_vm', vm.id)).catch(() => {})
+    }
+  }
+}
+
+before(async () => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for handle-codex-images tests (set KIN_SCHEDULER_BIN)')
+  sharedSchedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-images-rust-sched-'))
+  sharedSchedulerRuntime = createSchedulerRuntime({
+    cfg: { paths: { data: sharedSchedRoot, project: sharedSchedRoot } },
+    getVms: () => (root && fs.existsSync(root) ? listVms(root) : []),
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(sharedSchedRoot, 'run', 'scheduler.sock'),
+      tokenPath: path.join(sharedSchedRoot, 'run', 'scheduler.token'),
+      capFile: path.join(sharedSchedRoot, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  await sharedSchedulerRuntime.start({ waitMs: 5_000, startLoops: false })
+})
+
+after(async () => {
+  if (sharedSchedulerRuntime) {
+    await sharedSchedulerRuntime.shutdown({ drain: false, stopProcess: true })
+    sharedSchedulerRuntime = null
+  }
+  if (sharedSchedRoot) {
+    fs.rmSync(sharedSchedRoot, { recursive: true, force: true })
+    sharedSchedRoot = null
+  }
+})
 
 const USAGE = {
   input_tokens: 300,
@@ -42,7 +103,8 @@ function upstream(status, payload, { raw = null } = {}) {
   return { status, headers: new Map(), text: async () => raw ?? JSON.stringify(payload) }
 }
 
-async function images({ kind = 'generations', body, headers = {}, ops = {}, stickyRouter = null } = {}) {
+async function images({ kind = 'generations', body, headers = {}, ops = {} } = {}) {
+  await syncProjectVms()
   const res = { statusCode: 0, body: null, setHeader() {} }
   const logBag = {}
   const stats = { errors: 0, requests: 0, by_route: {} }
@@ -60,14 +122,13 @@ async function images({ kind = 'generations', body, headers = {}, ops = {}, stic
     },
     routing: {},
     projectRoot: root,
-    stickyRouter,
     ops,
+    schedulerRuntime: sharedSchedulerRuntime,
   })
   return { res, logBag, stats }
 }
 
 beforeEach(() => {
-  resetOpenAIAccountRuntime()
   openDatabase({ dbPath: ':memory:' })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
@@ -241,11 +302,10 @@ test('a 401 refreshes the token once and retries on the same slot', async () => 
 test('x-codex-image-turn-id keeps an edit turn on the slot that served it', async () => {
   writeGptVm('vm-a')
   writeGptVm('vm-b')
-  const stickyRouter = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   const seen = []
   const fetchImpl = async (_url, init) => (seen.push(init.headers['chatgpt-account-id']), upstream(200, { data: [] }))
   const headers = { 'x-codex-image-turn-id': 'img-turn-7' }
-  for (let i = 0; i < 4; i++) await images({ headers, stickyRouter, ops: { fetchImpl } })
+  for (let i = 0; i < 4; i++) await images({ headers, ops: { fetchImpl } })
   assert.equal(new Set(seen).size, 1)
 })
 
@@ -275,10 +335,11 @@ function protocolHarness(rows, { apiKeyStore = null } = {}) {
       req.apiKeyKind = 'managed'
       return true
     },
-    requestLog: { start: () => ({ request_id: 'req-img' }), finish: (_ctx, row) => rows.push(row) },
+    requestLog: { start: () => ({ request_id: `req-img-${++imgReqSeq}` }), finish: (_ctx, row) => rows.push(row) },
     stats: { errors: 0, requests: 0, by_route: {} },
     groupsRepo: { rateMultiplier: () => 1 },
     routingConfig: {},
+    schedulerRuntime: sharedSchedulerRuntime,
   })
 }
 
@@ -296,6 +357,7 @@ function fakeRes() {
 
 test('the images route converts a multipart edit and logs without base64', async () => {
   writeGptVm('vm-a') // no SOCKS5 bound: the hop stops at proxy_required after conversion
+  await syncProjectVms()
   const rows = []
   const { handleImages } = protocolHarness(rows)
   const form = new FormData()
@@ -335,6 +397,7 @@ test('the images route picks slots by the key owner role, like search', async ()
   writeGptVm('vm-tenant')
   const file = path.join(root, 'vms', 'vm-tenant.json')
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), owner_user_id: 'u1' }))
+  await syncProjectVms()
   const roles = { a1: 'admin', u1: 'user' }
   const apiKeyStore = {
     users: { getById: (id) => ({ id, role: roles[id] }) },
@@ -358,6 +421,7 @@ test('the images route picks slots by the key owner role, like search', async ()
 
 test('the images route reads JSON generations', async () => {
   writeGptVm('vm-a')
+  await syncProjectVms()
   const rows = []
   const { handleImages } = protocolHarness(rows)
   const req = Readable.from([Buffer.from('{"model":"gpt-image-2.5-flare","prompt":"x"}')])
@@ -384,4 +448,77 @@ test('generations supports gpt-image-2.6-flare and gpt-image-2.6-sunburst', asyn
     assert.equal(res.statusCode, 200)
     assert.equal(logBag.image_model, model)
   }
+})
+
+test('images parks explicit 401/403 revocation, handles org disable, and rewrites 503->429 unless panelDiagnostics', async () => {
+  writeGptVm('vm-1')
+  writeGptVm('vm-2')
+  writeGptVm('vm-3')
+  writeGptVm('vm-4')
+  const responses = [
+    upstream(403, { error: { code: 'token_revoked', message: 'Token has been revoked' } }),
+    upstream(401, { error: { code: 'invalid_grant', message: 'Token has been revoked' } }),
+    upstream(403, { error: { code: 'workspace_deactivated' } }),
+    upstream(200, { created: 1, data: [] }),
+  ]
+  const seen = []
+  const fetchImpl = async (_url, init) => {
+    const id = init.headers['chatgpt-account-id']
+    const idx = seen.length
+    seen.push(id)
+    return responses[idx] || upstream(200, { created: 1, data: [] })
+  }
+  const { res } = await images({ ops: { fetchImpl } })
+  assert.equal(res.statusCode, 200)
+  assert.equal(seen.length, 4)
+  assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
+  assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')
+
+  // Reset to a single 503 slot to test client 503->429 rewrite vs master panelDiagnostics=true
+  for (const id of ['vm-1', 'vm-2', 'vm-3', 'vm-4']) {
+    fs.rmSync(path.join(root, 'vms', `${id}.json`), { force: true })
+    fs.rmSync(path.join(root, 'vms', id), { recursive: true, force: true })
+  }
+  writeGptVm('vm-503')
+  await syncProjectVms()
+  const hdrs = {}
+  const clientRes = {
+    statusCode: 0,
+    body: null,
+    setHeader(k, v) {
+      hdrs[k] = v
+    },
+  }
+  await handleCodexImages({
+    req: { headers: { 'user-agent': 'codex_exec/0.163.0' }, apiKeyKind: 'managed' },
+    res: clientRes,
+    kind: 'generations',
+    body: { model: 'gpt-image-2.5-flare', prompt: 'a cat', size: '1024x1024' },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((clientRes.statusCode = s), (clientRes.body = b)),
+    routing: {},
+    projectRoot: root,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(clientRes.statusCode, 429)
+  assert.ok(Number(hdrs['retry-after']) >= 1)
+
+  const diagRes = { statusCode: 0, body: null, setHeader() {} }
+  await handleCodexImages({
+    req: { headers: { 'user-agent': 'codex_exec/0.163.0', 'x-kin-vm': 'vm-503' }, apiKeyKind: 'master' },
+    res: diagRes,
+    kind: 'generations',
+    body: { model: 'gpt-image-2.5-flare', prompt: 'a cat', size: '1024x1024' },
+    logBag: {},
+    stats: { errors: 0, requests: 0, by_route: {} },
+    json: (_r, s, b) => ((diagRes.statusCode = s), (diagRes.body = b)),
+    routing: {},
+    projectRoot: root,
+    ops: { fetchImpl: async () => upstream(503, { error: { code: 'overloaded', message: 'busy' } }) },
+    schedulerRuntime: sharedSchedulerRuntime,
+  })
+  assert.equal(diagRes.statusCode, 503)
 })

@@ -10,7 +10,11 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import {
   buyerOwner,
   createCragShopHandler,
+  createGeminiCragShopHandler,
   cragShopRoute,
+  GEMINI_CATALOG_CACHE_KEY,
+  GEMINI_SHOP_OWNER_PREFIX,
+  geminiCragShopRoute,
   sameOriginPost,
   sessionBuyerOwner,
 } from '../../src/lib/admin/crag-shop.mjs'
@@ -1853,4 +1857,488 @@ test('migration 067 enforces sanitized activation failure columns and pollActiva
   assert.equal(activeRow.activation_error_recovery, null)
   assert.equal(activeRow.activation_request_id, null)
   assert.ok(statusCalls >= 1)
+})
+
+test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillment, and supports locked-price order renewal without renewalProof', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-direct-'))
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const hostId = 'd'.repeat(64)
+  const sentQuotes = []
+  const sentCreates = []
+  let statusSyncs = 0
+  let renewalProofCalls = 0
+  let supplierStatus = 'pending'
+
+  const handler = createCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    isCurrentAdmin: () => true,
+    subscription: {
+      purchaseDeviceId: () => hostId,
+      async status() {
+        statusSyncs++
+        return { state: 'active', host_id: hostId, slot_limit: 2 }
+      },
+      async renewalProof() {
+        renewalProofCalls++
+        throw new Error('should not require legacy renewalProof for renew_order_id')
+      },
+    },
+    supplier: {
+      async quote(input, proof) {
+        sentQuotes.push({ input, proof })
+        if (input.sku === 'renewal') {
+          return {
+            sku: 'renewal',
+            term: '1m',
+            months: 1,
+            slot_limit: 2,
+            subtotal_minor: 2900,
+            discount_minor: 0,
+            amount_minor: 2900,
+            renew_order_id: input.renew_order_id,
+          }
+        }
+        return { ...PLAN, months: 1, subtotal_minor: PLAN.amount_minor, discount_minor: 0 }
+      },
+      async create(row, _receipt, proof, purchase) {
+        sentCreates.push({ order_id: row.order_id, proof, purchase })
+        const amount = purchase.sku === 'renewal' ? 2900 : PLAN.amount_minor
+        return {
+          order: {
+            ...order(row.order_id, supplierStatus),
+            sku: row.sku,
+            amount_minor: amount,
+            host_id: purchase.host_id,
+            direct_credit: true,
+            ...(purchase.renew_order_id ? { renew_order_id: purchase.renew_order_id } : {}),
+          },
+        }
+      },
+      async status(row) {
+        const amount = row.sku === 'renewal' ? 2900 : PLAN.amount_minor
+        return {
+          ...order(row.order_id, supplierStatus),
+          sku: row.sku,
+          amount_minor: amount,
+          host_id: hostId,
+          direct_credit: true,
+        }
+      },
+      async claim() {
+        throw new Error('supplier.claim must never be called for fulfilled direct_credit orders')
+      },
+    },
+  })
+
+  const call = (method, endpoint, body) => {
+    const url = new URL(`${PANEL}${BASE}${endpoint}`)
+    return handler(
+      {
+        ...PERSON,
+        method,
+        raw: Buffer.from(body === undefined ? '' : JSON.stringify(body)),
+        headers: {
+          host: 'panel.example.test',
+          origin: PANEL,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      {},
+      url,
+      cragShopRoute(method, url.pathname),
+    )
+  }
+
+  // 1. Standard panel purchase injects host_id automatically for direct credit.
+  const buy = await call('POST', '/orders', {
+    ...INPUT,
+    request_id: 'direct-buy-1',
+    expected_amount_minor: PLAN.amount_minor,
+  })
+  assert.equal(buy.http, 200)
+  assert.equal(sentCreates[0].purchase.host_id, hostId)
+  assert.equal(buy.data.activation.state, 'manual')
+
+  // When payment completes and supplier returns direct_credit: true + fulfilled,
+  // status poll syncs host rights and marks order active automatically!
+  supplierStatus = 'fulfilled'
+  const buyFulfilled = await call('GET', `/orders/${buy.data.order_id}`)
+  assert.equal(buyFulfilled.http, 200)
+  assert.equal(buyFulfilled.data.status, 'fulfilled')
+  assert.equal(buyFulfilled.data.activation.state, 'active')
+  assert.equal(statusSyncs, 1)
+
+  // 2. Locked-price renewal quotes & creates with host_id + renew_order_id and NO legacy renewalProof.
+  const quote = await call('POST', '/quote', {
+    sku: 'renewal',
+    renew_order_id: buy.data.order_id,
+  })
+  assert.equal(quote.http, 200)
+  assert.equal(quote.data.amount_minor, 2900)
+  assert.equal(quote.data.renew_order_id, buy.data.order_id)
+  assert.equal(sentQuotes.at(-1).input.host_id, hostId)
+  assert.equal(sentQuotes.at(-1).proof, undefined)
+
+  const renew = await call('POST', '/orders', {
+    sku: 'renewal',
+    renew_order_id: buy.data.order_id,
+    payment_method: 'alipay',
+    request_id: 'direct-renew-1',
+    expected_amount_minor: 2900,
+  })
+  assert.equal(renew.http, 200)
+  assert.equal(sentCreates[1].purchase.host_id, hostId)
+  assert.equal(sentCreates[1].purchase.renew_order_id, buy.data.order_id)
+  assert.equal(sentCreates[1].proof, undefined)
+  assert.equal(renew.data.activation.state, 'active')
+  assert.equal(renewalProofCalls, 0)
+  assert.equal(statusSyncs, 2)
+
+  // 3. Fulfilled direct-credit order: /apply-renewal syncs rights without calling supplier.claim(),
+  //    and /claim returns clean 409 shop_direct_credit_no_voucher instead of hitting supplier.claim().
+  const applyRenew = await call('POST', `/orders/${renew.data.order_id}/apply-renewal`, {})
+  assert.equal(applyRenew.http, 200)
+  assert.equal(applyRenew.data.state, 'active')
+
+  const claimDirect = await call('POST', `/orders/${buy.data.order_id}/claim`, {})
+  assert.equal(claimDirect.http, 409)
+  assert.equal(claimDirect.error.code, 'shop_direct_credit_no_voucher')
+})
+
+test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct-credit sync({ sync: true })', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-gemini-shop-'))
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  // 1. Supplier pathPrefix validation & callback URL pairing
+  assert.throws(() => createShopSupplier(globalThis.fetch, { pathPrefix: 'gemini' }))
+  assert.throws(() => createShopSupplier(globalThis.fetch, { pathPrefix: '/gemini/nested' }))
+
+  const geminiOrderId = randomUUID()
+  const geminiRow = { order_id: geminiOrderId, sku: 'gemini-monthly', payment_method: 'alipay' }
+  const geminiPlan = {
+    sku: 'gemini-monthly',
+    term: '1m',
+    amount_minor: 9900,
+    slot_limit: 10,
+    product: 'craggemini',
+    stackable: true,
+  }
+  const geminiFields = {
+    ...fields(geminiOrderId),
+    money: '99.00',
+    notify_url: `${SHOP}/gemini/shop/epay/notify`,
+    return_url: `${SHOP}/gemini/shop/return`,
+  }
+  let supplierFields = geminiFields
+  const seenUrls = []
+  const geminiSupplier = createShopSupplier(
+    async (url) => {
+      seenUrls.push(url)
+      if (url.endsWith('/gemini/shop/plans')) {
+        return Response.json({ plans: [geminiPlan], payment_methods: ['alipay'] })
+      }
+      if (url.endsWith('/gemini/shop/orders')) {
+        return Response.json({
+          ...geminiPlan,
+          order_id: geminiOrderId,
+          status: 'pending',
+          payment_method: 'alipay',
+          created_at: 1_800_000_000,
+          url: ACTION,
+          data: supplierFields,
+        })
+      }
+      throw new Error(`unexpected supplier url: ${url}`)
+    },
+    { pathPrefix: '/gemini' },
+  )
+  const plans = await geminiSupplier.plans()
+  assert.equal(plans.plans[0].product, 'craggemini')
+  assert.equal(plans.plans[0].stackable, true)
+  const created = await geminiSupplier.create(geminiRow, PROOF)
+  assert.equal(created.form.data.notify_url, `${SHOP}/gemini/shop/epay/notify`)
+  assert.deepEqual(seenUrls, [`${SHOP}/gemini/shop/plans`, `${SHOP}/gemini/shop/orders`])
+
+  // Non-prefixed Claude callbacks must be rejected by the Gemini supplier.
+  supplierFields = { ...geminiFields, notify_url: `${SHOP}/shop/epay/notify`, return_url: `${SHOP}/shop/return` }
+  await assert.rejects(() => geminiSupplier.create(geminiRow, PROOF), { code: 'shop_invalid_reply' })
+
+  // 2. Route & ACL checks for /api/panel/gemini/crag-shop/*
+  const GEMINI_BASE = '/api/panel/gemini/crag-shop'
+  assert.equal(geminiCragShopRoute('GET', `${GEMINI_BASE}/plans`), 'plans')
+  assert.equal(geminiCragShopRoute('POST', `${GEMINI_BASE}/quote`), 'quote')
+  assert.equal(geminiCragShopRoute('POST', `${GEMINI_BASE}/orders`), 'create')
+  assert.equal(geminiCragShopRoute('POST', `${GEMINI_BASE}/orders/${geminiOrderId}/claim`), 'claim')
+  assert.equal(geminiCragShopRoute('POST', `${GEMINI_BASE}/orders/${geminiOrderId}/apply-renewal`), 'apply-renewal')
+  assert.equal(geminiCragShopRoute('GET', `${GEMINI_BASE}/activation-targets`), null)
+  assert.equal(geminiCragShopRoute('POST', `${GEMINI_BASE}/device/orders`), null)
+  for (const role of ['user', 'super', 'admin']) {
+    assert.equal(authorizePanelRoute('POST', `${GEMINI_BASE}/orders`, role).ok, true)
+  }
+  assert.equal(authorizePanelRoute('POST', `${GEMINI_BASE}/orders/${geminiOrderId}/apply-renewal`, 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', `${GEMINI_BASE}/orders/${geminiOrderId}/apply-renewal`, 'admin').ok, true)
+
+  // 3. Handler isolation: ownerPrefix, catalogCacheKey, sync({ sync: true }), pollOrderExpiry
+  const geminiHostId = 'e'.repeat(64)
+  const syncArgs = []
+  let geminiRemoteStatus = 'pending'
+  let claudeExpiryPolls = 0
+  let geminiExpiryPolls = 0
+
+  const claudeHandler = createCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    isCurrentAdmin: () => true,
+    supplier: {
+      async plans() {
+        return { plans: [PLAN], payment_methods: ['alipay'] }
+      },
+      async status() {
+        claudeExpiryPolls++
+        throw new Error('Claude expiry poll must not query Gemini orders')
+      },
+    },
+  })
+
+  const geminiHandler = createGeminiCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    isCurrentAdmin: () => true,
+    subscription: {
+      purchaseDeviceId: () => geminiHostId,
+      async status(opts) {
+        syncArgs.push(opts)
+        return { active: true, host_id: geminiHostId, slot_limit: 10 }
+      },
+    },
+    supplier: {
+      async plans() {
+        return { plans: [geminiPlan], payment_methods: ['alipay'] }
+      },
+      async quote() {
+        return { ...geminiPlan, months: 1, subtotal_minor: 9900, discount_minor: 0 }
+      },
+      async create(row, _receipt, _proof, purchase) {
+        assert.equal(purchase.host_id, geminiHostId)
+        return {
+          order: {
+            ...geminiPlan,
+            order_id: row.order_id,
+            status: geminiRemoteStatus,
+            payment_method: row.payment_method,
+            created_at: 1_800_000_000,
+            host_id: geminiHostId,
+            direct_credit: true,
+          },
+        }
+      },
+      async status(row) {
+        geminiExpiryPolls++
+        return {
+          ...geminiPlan,
+          order_id: row.order_id,
+          status: geminiRemoteStatus,
+          payment_method: row.payment_method,
+          created_at: 1_800_000_000,
+          host_id: geminiHostId,
+          direct_credit: true,
+        }
+      },
+    },
+  })
+
+  const callGemini = (method, endpoint, body) => {
+    const url = new URL(`${PANEL}${GEMINI_BASE}${endpoint}`)
+    return geminiHandler(
+      {
+        ...PERSON,
+        method,
+        raw: Buffer.from(body === undefined ? '' : JSON.stringify(body)),
+        headers: {
+          host: 'panel.example.test',
+          origin: PANEL,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      {},
+      url,
+      geminiCragShopRoute(method, url.pathname),
+    )
+  }
+
+  // Catalog caches are stored under separate keys.
+  assert.equal((await callGemini('GET', '/plans')).http, 200)
+  const claudePlansUrl = new URL(`${PANEL}${BASE}/plans`)
+  assert.equal((await claudeHandler({ ...PERSON, method: 'GET', headers: {} }, {}, claudePlansUrl, 'plans')).http, 200)
+  assert.ok(db.prepare('SELECT value FROM settings WHERE key = ?').get('crag_shop_catalog_cache_v1'))
+  assert.ok(db.prepare('SELECT value FROM settings WHERE key = ?').get(GEMINI_CATALOG_CACHE_KEY))
+
+  // activation_target is rejected on Gemini orders.
+  const badTarget = await callGemini('POST', '/orders', {
+    sku: 'gemini-monthly',
+    payment_method: 'alipay',
+    request_id: 'gemini-bad-target',
+    expected_amount_minor: 9900,
+    activation_target: { vm_id: 'vm-1' },
+  })
+  assert.equal(badTarget.http, 400)
+  assert.equal(badTarget.error.code, 'shop_invalid_request')
+
+  // Create Gemini order -> stored with craggemini: owner prefix, invisible to Claude order list.
+  const buy = await callGemini('POST', '/orders', {
+    sku: 'gemini-monthly',
+    payment_method: 'alipay',
+    request_id: 'gemini-buy-1',
+    expected_amount_minor: 9900,
+  })
+  assert.equal(buy.http, 200)
+  const rowInDb = db.prepare('SELECT owner FROM crag_shop_orders WHERE order_id = ?').get(buy.data.order_id)
+  assert.equal(rowInDb.owner, `${GEMINI_SHOP_OWNER_PREFIX}${PERSON.panelBuyerOwner}`)
+
+  const claudeListUrl = new URL(`${PANEL}${BASE}/orders`)
+  const claudeList = await claudeHandler({ ...PERSON, method: 'GET', headers: {} }, {}, claudeListUrl, 'list')
+  assert.equal(claudeList.data.orders.length, 0)
+
+  // Age the Gemini order past PAYMENT_WINDOW: Claude pollOrderExpiry must ignore it!
+  db.prepare('UPDATE crag_shop_orders SET reserved_at = 1 WHERE order_id = ?').run(buy.data.order_id)
+  await claudeHandler.pollOrderExpiry()
+  assert.equal(claudeExpiryPolls, 0)
+  assert.equal(
+    db.prepare('SELECT closed_at FROM crag_shop_orders WHERE order_id = ?').get(buy.data.order_id).closed_at,
+    null,
+  )
+
+  // Now fulfill on supplier: Gemini status poll triggers subscription.status({ sync: true })!
+  geminiRemoteStatus = 'fulfilled'
+  const synced = await callGemini('GET', `/orders/${buy.data.order_id}`)
+  assert.equal(synced.http, 200)
+  assert.equal(synced.data.status, 'fulfilled')
+  assert.equal(synced.data.activation.state, 'active')
+  assert.deepEqual(syncArgs, [{ sync: true }])
+
+  // Gemini expiry poll checks only Gemini orders (and leaves fulfilled ones open).
+  const expireOrder = await callGemini('POST', '/orders', {
+    sku: 'gemini-monthly',
+    payment_method: 'alipay',
+    request_id: 'gemini-expire-1',
+    expected_amount_minor: 9900,
+  })
+  assert.equal(expireOrder.http, 200)
+  geminiRemoteStatus = 'pending'
+  db.prepare("UPDATE crag_shop_orders SET status = 'pending', reserved_at = 1 WHERE order_id = ?").run(
+    expireOrder.data.order_id,
+  )
+  const beforeGeminiPolls = geminiExpiryPolls
+  await geminiHandler.pollOrderExpiry()
+  assert.equal(geminiExpiryPolls, beforeGeminiPolls + 1)
+  assert.ok(
+    db.prepare('SELECT closed_at FROM crag_shop_orders WHERE order_id = ?').get(expireOrder.data.order_id).closed_at,
+  )
+})
+
+test('reflectOrder tolerates omitted optional fields on resume and rejects conflicting values', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-reflect-'))
+  const db = createDatabase({ dbPath: path.join(root, 'kin.db') })
+  t.after(() => {
+    db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  let resumeOrder = null
+  const handle = createCragShopHandler({
+    dataDir: root,
+    publicBaseUrl: PANEL,
+    getDb: () => db,
+    json: (_, http, body) => ({ http, ...body }),
+    readRawBody: (req) => req.raw,
+    supplier: {
+      async create(row) {
+        return {
+          order: {
+            ...PLAN,
+            months: 3,
+            subtotal_minor: 59900,
+            discount_minor: 0,
+            order_id: row.order_id,
+            status: 'pending',
+            payment_method: row.payment_method,
+            created_at: 1_800_000_000,
+          },
+          form: { url: ACTION, data: fields(row.order_id) },
+        }
+      },
+      async resume(row) {
+        return {
+          order: resumeOrder(row),
+          form: { url: ACTION, data: fields(row.order_id) },
+        }
+      },
+    },
+  })
+  const call = (method, endpoint, body) => {
+    const url = new URL(`${PANEL}${BASE}${endpoint}`)
+    return handle(
+      {
+        ...PERSON,
+        method,
+        raw: Buffer.from(JSON.stringify(body)),
+        headers: {
+          host: 'panel.example.test',
+          origin: PANEL,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      {},
+      url,
+      cragShopRoute(method, url.pathname),
+    )
+  }
+  const created = await call('POST', '/orders', INPUT)
+  assert.equal(created.http, 200)
+  assert.equal(created.data.months, 3)
+
+  // Omitted optional fields on subsequent resume still match existing stored snapshot.
+  resumeOrder = (row) => ({
+    ...PLAN,
+    order_id: row.order_id,
+    status: 'pending',
+    payment_method: row.payment_method,
+    created_at: 1_800_000_000,
+  })
+  const resumedOmitted = await call('POST', `/orders/${created.data.order_id}/resume`, {})
+  assert.equal(resumedOmitted.http, 200)
+  assert.equal(resumedOmitted.data.months, 3)
+
+  // Conflicting optional field must be rejected as shop_invalid_reply.
+  resumeOrder = (row) => ({
+    ...PLAN,
+    months: 1,
+    order_id: row.order_id,
+    status: 'pending',
+    payment_method: row.payment_method,
+    created_at: 1_800_000_000,
+  })
+  const resumedConflict = await call('POST', `/orders/${created.data.order_id}/resume`, {})
+  assert.equal(resumedConflict.http, 502)
+  assert.equal(resumedConflict.error.code, 'shop_invalid_reply')
 })

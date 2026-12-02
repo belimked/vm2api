@@ -49,21 +49,23 @@ test('CRAG host capacity rejections stop without an account or egress cooldown',
 })
 
 test('a locally rejected CRAG quota hop can move to another slot without cooling down', () => {
-  const code = 'license_crag_host_over_quota'
-  const rejected = {
-    ok: false,
-    status: 403,
-    terminalState: 'rejected',
-    upstreamExecutions: 0,
-    body: { type: 'error', error: { type: 'permission_error', code } },
+  for (const code of ['license_crag_host_over_quota', 'license_crag_host_usage_unverified']) {
+    const rejected = {
+      ok: false,
+      status: 403,
+      terminalState: 'rejected',
+      upstreamExecutions: 0,
+      body: { type: 'error', error: { type: 'permission_error', code } },
+    }
+    const policy = classifyUpstreamResult(rejected)
+    assert.equal(policy.reason, code)
+    assert.equal(policy.scope, 'worker')
+    assert.equal(policy.action, 'continue')
+    assert.equal(policy.retrySameAccount, false)
+    assert.equal(policy.cooldownUntil, null)
+    assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
+    assert.equal(classifyUpstreamResult({ ...rejected, upstreamExecutions: 1 }).action, 'stop')
   }
-  const policy = classifyUpstreamResult(rejected)
-  assert.equal(policy.reason, code)
-  assert.equal(policy.scope, 'worker')
-  assert.equal(policy.action, 'continue')
-  assert.equal(policy.retrySameAccount, false)
-  assert.equal(policy.cooldownUntil, null)
-  assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
 })
 
 test('unified account 429 without reset header uses usage window then 30 minutes', () => {
@@ -134,6 +136,23 @@ test('#163: a bare 429 is unknown for every model; the model name never decides 
   }
 })
 
+test('a long Retry-After alone never parks an account or model', () => {
+  for (const model of ['claude-fable-5-2', 'claude-opus-5-5']) {
+    const policy = classifyUpstreamResult(
+      {
+        status: 429,
+        headers: { 'retry-after': '109005' },
+        body: { error: { type: 'rate_limit_error', message: "This request would exceed your account's rate limit." } },
+      },
+      { model, now: 1000 },
+    )
+    assert.equal(policy.reason, 'rate_limited_unknown')
+    assert.equal(policy.action, 'continue')
+    assert.equal(policy.cooldownUntil, null)
+    assert.equal(policy.decision.cooldownUntilMs, null)
+  }
+})
+
 test('#1139: only a proven Fable window cools the Fable family', () => {
   const error = { type: 'rate_limit_error', message: 'Error' }
   const body = { type: 'error', error }
@@ -155,12 +174,7 @@ test('#1139: only a proven Fable window cools the Fable family', () => {
       'fable_rate_limited',
       'continue-and-cooldown',
     ],
-    [
-      'forwarded Retry-After',
-      { ...result, headers: { 'Retry-After': '7' } },
-      'rate_limited_unknown',
-      'continue-and-cooldown',
-    ],
+    ['forwarded Retry-After', { ...result, headers: { 'Retry-After': '7' } }, 'rate_limited_unknown', 'continue'],
     ['no native facts', { status: 429, body }, 'rate_limited_unknown', 'continue'],
     [
       'different error text',
@@ -1298,4 +1312,294 @@ test('#1562: committed or post-first-byte streams are not classified as pre-firs
     { committed: false, firstByteAt: now - 50 },
   )
   assert.equal(classifyUpstreamResult(postFirstByteSocksTimeout, { now }).reason, 'provider_timeout')
+})
+
+test('upstream 400/403 count toward unit circuit while local validation, refusals, license and first repairable 400 do not', () => {
+  const now = 1_700_000_000_000
+
+  // Upstream generic 400 stops (no failover) and counts toward circuit.
+  const generic400 = classifyUpstreamResult(
+    { status: 400, body: { error: { type: 'invalid_request_error', message: 'bad upstream payload' } } },
+    { model: 'claude-sonnet-5', now },
+  )
+  assert.equal(generic400.action, 'stop')
+  assert.equal(generic400.reason, 'invalid_request')
+  assert.equal(generic400.circuit, true)
+  assert.equal(shouldContinue(generic400), false)
+
+  // First-attempt repairable 400 does NOT count; post-repair 400 DOES count.
+  const firstRepairable = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Conversation must end with a user message' } } },
+    { repaired: false, now },
+  )
+  assert.equal(firstRepairable.action, 'repair-and-retry')
+  assert.equal(firstRepairable.circuit, undefined)
+  const postRepair400 = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'Conversation must end with a user message' } } },
+    { repaired: true, now },
+  )
+  assert.equal(postRepair400.action, 'stop')
+  assert.equal(postRepair400.reason, 'invalid_request')
+  assert.equal(postRepair400.circuit, true)
+
+  // Upstream 400 credential_ensure_failed and organization_disabled count toward circuit.
+  const ensure400 = classifyUpstreamResult(
+    {
+      status: 400,
+      credential_ensure_failed: true,
+      body: { error: { type: 'worker_error', code: 'refresh_failed', message: 'OAuth refresh failed' } },
+    },
+    { now },
+  )
+  assert.equal(ensure400.reason, 'credential_refresh_failed')
+  assert.equal(ensure400.circuit, true)
+
+  const org400 = classifyUpstreamResult(
+    { status: 400, body: { error: { message: 'This organization has been disabled.' } } },
+    { now },
+  )
+  assert.equal(org400.reason, 'organization_disabled')
+  assert.equal(org400.circuit, true)
+
+  const org401 = classifyUpstreamResult(
+    { status: 401, body: { error: { message: 'This organization has been disabled.' } } },
+    { now },
+  )
+  assert.equal(org401.reason, 'organization_disabled')
+  assert.equal(org401.circuit, undefined)
+
+  // Upstream 403s count toward circuit.
+  for (const [label, result, opts] of [
+    [
+      'permission_denied',
+      { status: 403, body: { error: { type: 'permission_error', message: 'permission denied' } } },
+      { model: 'claude-sonnet-5', now },
+    ],
+    [
+      'proxy_or_edge_forbidden',
+      { status: 403, body: { error: { message: '<html>Cloudflare blocked</html>' } } },
+      { model: 'claude-sonnet-5', now },
+    ],
+    [
+      'fable_plan_denied',
+      { status: 403, body: { error: { type: 'permission_error', message: 'permission denied' } } },
+      { model: 'claude-fable-5', now },
+    ],
+    [
+      'organization_disabled_403',
+      {
+        status: 403,
+        body: { error: { message: 'OAuth authentication is currently not allowed for this organization.' } },
+      },
+      { model: 'claude-sonnet-5', now },
+    ],
+  ]) {
+    const policy = classifyUpstreamResult(result, opts)
+    assert.equal(policy.circuit, true, label)
+  }
+
+  // Local validation / capability / refusal / license 400 & 403 do NOT count toward circuit.
+  for (const [label, result] of [
+    [
+      'invalid_kernel_request',
+      { status: 400, body: { error: { code: 'invalid_kernel_request', message: 'bad field' } } },
+    ],
+    [
+      'unsupported_capability',
+      { status: 400, body: { error: { code: 'unsupported_capability', message: 'unsupported' } } },
+    ],
+    [
+      'thinking_incompatible',
+      { status: 400, body: { error: { code: 'thinking_incompatible', message: 'budget too large' } } },
+    ],
+    [
+      'usage_policy_refusal',
+      {
+        status: 400,
+        body: {
+          error: {
+            message:
+              'API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy.',
+          },
+        },
+      },
+    ],
+    ['content_policy_refusal', { status: 400, body: { error: { upstream_code: 'cyber_policy', message: 'blocked' } } }],
+    ['license_required', { status: 403, body: { error: { code: 'license_required', message: 'no license' } } }],
+  ]) {
+    const policy = classifyUpstreamResult(result, { model: 'claude-sonnet-5', now })
+    assert.equal(policy.circuit, undefined, label)
+  }
+})
+
+test('deterministic request-schema 400s stop without tripping unit circuits', () => {
+  const now = 1_700_000_000_000
+  for (const [label, message] of [
+    ['advisor_extra_input_schema', 'tools.0.advisor_20260301.input_schema: Extra inputs are not permitted'],
+    [
+      'advisor_missing_beta_tag',
+      "tools.0: Input tag 'advisor_20260301' found using 'type' does not match any of the expected tags: 'bash_20250124'",
+    ],
+    ['field_required', 'messages.0.content: Field required'],
+    ['type_validation', 'max_tokens: Input should be a valid integer'],
+    ['unknown_extra_input', 'tools.1.custom.foo: Extra inputs are not permitted'],
+  ]) {
+    const policy = classifyUpstreamResult(
+      { status: 400, body: { error: { type: 'invalid_request_error', message } } },
+      { model: 'claude-sonnet-5', now },
+    )
+    assert.equal(policy.scope, 'request', label)
+    assert.equal(policy.action, 'stop', label)
+    assert.equal(policy.reason, 'invalid_request_schema', label)
+    assert.equal(policy.cooldownUntil, null, label)
+    assert.equal(policy.circuit, undefined, label)
+    assert.equal(shouldContinue(policy), false, label)
+  }
+})
+
+test('Requirement 4: 503 local storage / WAL / queue faults route on worker without account overload cooldown', () => {
+  const now = 1_700_000_000_000
+  for (const [label, body, expectedReason, expectedCircuit] of [
+    [
+      'continuation_storage_error',
+      { error: { type: 'continuation_storage_error', message: 'ENOSPC: no space left on device' } },
+      'continuation_storage_error',
+      true,
+    ],
+    [
+      'tool_grant_wal_503_overloaded',
+      { error: { type: 'overloaded_error', message: 'append tool grant WAL failed: disk is full' } },
+      'tool_grant_storage_error',
+      true,
+    ],
+    [
+      'generic_disk_full',
+      { error: { type: 'api_error', message: 'sqlite_full: database or disk is full' } },
+      'storage_unavailable',
+      true,
+    ],
+    [
+      'runtime_queue_full',
+      { error: { type: 'overloaded_error', message: 'runtime queue is full' } },
+      'runtime_queue_full',
+      undefined,
+    ],
+  ]) {
+    const policy = classifyUpstreamResult({ status: 503, body }, { model: 'claude-sonnet-5', now })
+    assert.equal(policy.scope, 'worker', label)
+    assert.equal(policy.action, 'continue', label)
+    assert.equal(policy.reason, expectedReason, label)
+    assert.equal(policy.retrySameAccount, false, label)
+    assert.equal(policy.cooldownUntil, null, label)
+    assert.equal(policy.circuit, expectedCircuit, label)
+  }
+
+  const genuineOverload = classifyUpstreamResult(
+    { status: 503, body: { error: { type: 'overloaded_error', message: 'upstream overloaded' } } },
+    { model: 'claude-sonnet-5', now },
+  )
+  assert.equal(genuineOverload.scope, 'provider')
+  assert.equal(genuineOverload.reason, 'provider_overloaded')
+  assert.equal(genuineOverload.cooldownUntil, null)
+  assert.equal(genuineOverload.circuit, true)
+
+  const generic503 = classifyUpstreamResult(
+    { status: 503, body: { error: { type: 'api_error', message: 'upstream down' } } },
+    { model: 'claude-sonnet-5', now },
+  )
+  assert.equal(generic503.scope, 'provider')
+  assert.equal(generic503.reason, 'upstream_server_error')
+  assert.equal(generic503.cooldownUntil, null)
+  assert.equal(generic503.circuit, true)
+})
+
+test('CRAG license_invalid stops by default, fails over once without cooldown after hop retry, and stops if committed', () => {
+  const body = {
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  }
+  const direct = classifyUpstreamResult({ ok: false, status: 403, committed: false, body })
+  assert.equal(direct.scope, 'request')
+  assert.equal(direct.action, 'stop')
+  assert.equal(direct.reason, 'license_invalid')
+  assert.equal(direct.cooldownUntil, null)
+
+  const afterHopRetry = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: false,
+    license_retried: true,
+    body,
+  })
+  assert.equal(afterHopRetry.scope, 'worker')
+  assert.equal(afterHopRetry.action, 'continue')
+  assert.equal(afterHopRetry.reason, 'license_invalid')
+  assert.equal(afterHopRetry.retrySameAccount, false)
+  assert.equal(afterHopRetry.cooldownUntil, null)
+
+  const committed = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: true,
+    license_retried: true,
+    body,
+  })
+  assert.equal(committed.action, 'stop')
+})
+
+test('shared unit-decision primitives cover grant revocations, proxy 403s, and stateEffect', async () => {
+  const { attachFailureDecision, isGrantRevokedText } = await import('../../src/lib/pool/unit-decision.mjs')
+  const { isProxyEdge403Text } = await import('../../src/lib/pool/upstream-error-policy.mjs')
+
+  for (const sample of [
+    'Token has been revoked',
+    'token_revoked',
+    'Encountered invalidated oauth token for user',
+    'oauth_revoked',
+    'invalid_grant',
+    'oauth_invalid_grant',
+  ]) {
+    assert.equal(isGrantRevokedText(sample), true, sample)
+  }
+  assert.equal(isGrantRevokedText('temporary upstream timeout'), false)
+
+  assert.equal(isProxyEdge403Text('<!doctype html><title>Just a moment...</title>'), true)
+  assert.equal(isProxyEdge403Text('Cloudflare Ray ID: 123'), true)
+  assert.equal(isProxyEdge403Text('forbidden by proxy'), true)
+  assert.equal(isProxyEdge403Text('permission_error: forbidden'), false)
+
+  assert.equal(
+    attachFailureDecision({ scope: 'worker', action: 'continue', reason: 'worker_process_exit' }).decision.stateEffect,
+    'none',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'key', action: 'continue-and-cooldown', cooldownUntil: Date.now() + 60_000 })
+      .decision.stateEffect,
+    'cooldown_key',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'account', action: 'continue-and-cooldown', cooldownUntil: Date.now() + 30_000 })
+      .decision.stateEffect,
+    'cooldown_account',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'provider', action: 'continue', circuit: true, reason: 'provider_overloaded' })
+      .decision.stateEffect,
+    'circuit',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'account', action: 'continue', reason: 'oauth_revoked' }).decision.stateEffect,
+    'unschedulable',
+  )
+
+  const procExit = classifyUpstreamResult({
+    status: 503,
+    body: { error: { type: 'process_error', message: 'crag-v2 exited with code 137' } },
+  })
+  assert.equal(procExit.reason, 'worker_process_exit')
+  assert.equal(Boolean(procExit.circuit), false)
+  assert.equal(procExit.decision.stateEffect, 'none')
 })

@@ -1,15 +1,18 @@
-import { test, beforeEach } from 'node:test'
+import { test, before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import { WebSocket } from 'ws'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
+import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { createSchedulerRuntime, formatNodeKey } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import {
   createResponsesWsHandler,
   createSseJsonBridge,
@@ -18,6 +21,56 @@ import {
   isProtocolWarmup,
   responseInterruptAcceptedFrame,
 } from '../../src/lib/protocol/responses-ws.mjs'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(__dirname, '../..')
+
+function resolveSchedulerBin() {
+  for (const candidate of [
+    process.env.KIN_SCHEDULER_BIN,
+    path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'kin-scheduler.exe' : 'kin-scheduler'),
+    '/tmp/vm2api-sched-m3-target/release/kin-scheduler',
+    '/tmp/vm2api-sched-target/release/kin-scheduler',
+  ]) {
+    if (candidate && fs.existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+let sharedWsSchedRoot = null
+let sharedWsSchedulerRuntime = null
+let activeWsProjectRoot = null
+
+before(async () => {
+  const binPath = resolveSchedulerBin()
+  assert.ok(binPath, 'kin-scheduler binary must exist for responses-ws tests (set KIN_SCHEDULER_BIN)')
+  sharedWsSchedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'responses-ws-rust-sched-'))
+  sharedWsSchedulerRuntime = createSchedulerRuntime({
+    cfg: { paths: { data: sharedWsSchedRoot, project: sharedWsSchedRoot } },
+    getVms: () => (activeWsProjectRoot && fs.existsSync(activeWsProjectRoot) ? listVms(activeWsProjectRoot) : []),
+    getRoutingConfig: () => ({}),
+    telemetryIntervalMs: 0,
+    clientOptions: {
+      binPath,
+      socketPath: path.join(sharedWsSchedRoot, 'run', 'scheduler.sock'),
+      tokenPath: path.join(sharedWsSchedRoot, 'run', 'scheduler.token'),
+      capFile: path.join(sharedWsSchedRoot, 'run', 'scheduler.cap.json'),
+      manageProcess: true,
+    },
+  })
+  await sharedWsSchedulerRuntime.start({ waitMs: 5_000, startLoops: false })
+})
+
+after(async () => {
+  if (sharedWsSchedulerRuntime) {
+    await sharedWsSchedulerRuntime.shutdown({ drain: false, stopProcess: true })
+    sharedWsSchedulerRuntime = null
+  }
+  if (sharedWsSchedRoot) {
+    fs.rmSync(sharedWsSchedRoot, { recursive: true, force: true })
+    sharedWsSchedRoot = null
+  }
+})
 
 function json(res, status, body) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
@@ -30,14 +83,24 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
 }
 
-async function listen({ routing, requireAuth, handleProtocol, maxBodyBytes }) {
+async function listen({
+  routing,
+  getRouting = null,
+  requireAuth,
+  handleProtocol,
+  maxBodyBytes,
+  preDispatch = null,
+  poolsRepo = null,
+}) {
   const httpHits = []
   const handler = createResponsesWsHandler({
     handleProtocol,
     requireAuth,
     json,
-    getRouting: () => routing,
+    getRouting: getRouting || (() => routing),
     maxBodyBytes,
+    preDispatch,
+    poolsRepo,
   })
   const server = http.createServer((req, res) => {
     if (req.method === 'POST' && (req.url === '/v1/responses' || req.url === '/responses')) {
@@ -83,7 +146,7 @@ function openWs(url, headers = {}) {
         } catch {
           body = {}
         }
-        done({ ok: false, status: res.statusCode, body, ws: null })
+        done({ ok: false, status: res.statusCode, headers: res.headers, body, ws: null })
       })
     })
     ws.once('error', (error) => {
@@ -167,6 +230,11 @@ async function listenWithHandleProtocol(
     codexOps,
     requestLog,
     apiKeyStore,
+    stickyRouter = {
+      extractPoolKey: () => 'ws-real',
+      collectPoolKeys: () => ['ws-real'],
+      resolve: () => null,
+    },
     routing = {
       websocket: { enabled: true },
       pool: { fallback_wait_timeout_ms: 3000 },
@@ -195,12 +263,19 @@ async function listenWithHandleProtocol(
       codex: codexRouting,
     }),
   )
+  activeWsProjectRoot = root
+  await sharedWsSchedulerRuntime.syncConfigNow('responses_ws_test')
+  await sharedWsSchedulerRuntime.pushTelemetryNow()
+  for (const vm of listVms(root)) {
+    await sharedWsSchedulerRuntime.unrestNode(formatNodeKey('codex_vm', vm.id)).catch(() => {})
+  }
   const stats = { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 }
   const { handleProtocol } = createHandleProtocol({
     json,
     writeSSEHeaders,
     readBody: readJson,
     requireAuth,
+    schedulerRuntime: sharedWsSchedulerRuntime,
     cfg: {
       rewrite: { enabled: false },
       intercept: { rules: [] },
@@ -213,11 +288,7 @@ async function listenWithHandleProtocol(
       paths: { data: root, project: root },
     },
     requestLog,
-    stickyRouter: {
-      extractPoolKey: () => 'ws-real',
-      collectPoolKeys: () => ['ws-real'],
-      resolve: () => null,
-    },
+    stickyRouter,
     accountQuota: { sessions: null, ingestHeaders: () => {} },
     apiKeyStore,
     apiScheduler: {},
@@ -234,8 +305,6 @@ async function listenWithHandleProtocol(
   })
   return listen({ routing, requireAuth, handleProtocol })
 }
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 test('a terminal SSE event without a final newline reaches the WebSocket client', async () => {
   const live = await listen({
@@ -1154,7 +1223,12 @@ test('real handleProtocol: a Codex incomplete response reaches WebSocket and its
     assert.equal(spent.tokens_out, 10_000)
     assert.ok(spent.quota_used > 0)
     assert.equal(spent.status, 'quota_exhausted')
+    const quotaErrFrame = nextFrame(opened.ws, (frame) => frame.type === 'error')
     opened.ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'second' }))
+    const errFrame = await quotaErrFrame
+    assert.equal(errFrame.status, 402)
+    assert.equal(errFrame.error.code, 'api_key_quota_exhausted')
+    assert.equal(errFrame.error.details?.limit_type, 'usd_quota')
     await waitFinish(2)
     assert.equal(finishCalls[1].error_code, 'api_key_quota_exhausted')
     assert.equal(hops, 1)
@@ -1212,5 +1286,703 @@ test('unexpected handler failures do not expose internal exception details', asy
   } finally {
     opened.ws.close()
     await live.close()
+  }
+})
+
+test('WebSocket upgrade handshake preserves Retry-After headers set before json()', async () => {
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth(_req, res) {
+      res.setHeader('Retry-After', '17')
+      json(res, 402, {
+        error: {
+          type: 'rate_limit_error',
+          code: 'api_key_rate_limit',
+          message: 'API key 5h spend limit exceeded',
+          details: { limit_type: 'spend_5h', retry_after: 17 },
+        },
+      })
+      return false
+    },
+    async handleProtocol() {},
+  })
+  try {
+    const denied = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(denied.ok, false)
+    assert.equal(denied.status, 402)
+    assert.equal(denied.headers?.['retry-after'], '17')
+    assert.equal(denied.body?.error?.details?.limit_type, 'spend_5h')
+  } finally {
+    await live.close()
+  }
+})
+
+test('responses-ws sets _responsesWsReplay while retaining full input across turns', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      const turn = seen.length + 1
+      seen.push({
+        input: body.input,
+        replay: req._responsesWsReplay,
+      })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const item = {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: `reply-${turn}` }],
+      }
+      res.write(
+        `data: ${JSON.stringify({ type: 'response.created', response: { id: `resp_r_${turn}`, output: [] } })}\n\n`,
+      )
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: { id: `resp_r_${turn}`, status: 'completed', output: [item] },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+  try {
+    const d1 = nextFrame(opened.ws, (f) => f.type === 'response.completed')
+    opened.ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] }],
+      }),
+    )
+    await d1
+
+    const d2 = nextFrame(opened.ws, (f) => f.type === 'response.completed')
+    opened.ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_r_1',
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'second' }] }],
+      }),
+    )
+    await d2
+
+    assert.deepEqual(seen[0].replay, {})
+    assert.equal(seen[0].input.length, 1)
+    assert.deepEqual(seen[1].replay, { previous_response_id: 'resp_r_1' })
+    assert.equal(seen[1].input.length, 3)
+  } finally {
+    opened.ws.close()
+    await live.close()
+  }
+})
+
+test('live x-tap-interrupt websocket mode forwards interrupt (204/409) without aborting and caches interrupted replay', async () => {
+  const interruptCalls = []
+  let abortedCount = 0
+  let releaseTurn1 = null
+  let interruptStatus = 204
+  const capturedInputs = []
+
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      const turn = capturedInputs.length + 1
+      capturedInputs.push(body.input)
+      req.once('aborted', () => {
+        abortedCount++
+      })
+      req._onCodexInterruptReady?.({
+        requestId: `kreq-ws-${turn}`,
+        interruptMode: 'websocket',
+        interrupt: async (responseId) => {
+          interruptCalls.push({ turn, responseId, status: interruptStatus })
+          if (interruptStatus === 204 && releaseTurn1) releaseTurn1()
+          return { ok: interruptStatus === 204, status: interruptStatus }
+        },
+      })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (turn === 1) {
+        const partial = {
+          type: 'message',
+          role: 'assistant',
+          status: 'incomplete',
+          content: [{ type: 'output_text', text: 'half-answer' }],
+        }
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_live_1', output: [] } })}\n\n`,
+        )
+        await new Promise((resolve) => {
+          releaseTurn1 = resolve
+        })
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.interrupt.accepted',
+            previous_response_id: 'resp_live_1',
+            mode: 'discard_partial_items',
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.incomplete',
+            response: {
+              id: 'resp_live_1',
+              status: 'incomplete',
+              incomplete_details: { reason: 'interrupted' },
+              output: [partial],
+            },
+          })}\n\n`,
+        )
+        res.end()
+        return
+      }
+
+      if (turn === 2) {
+        const resp2 = {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'continued' }],
+        }
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_live_2', output: [] } })}\n\n`,
+        )
+        await new Promise((r) => setTimeout(r, 120))
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_live_2', status: 'completed', output: [resp2] } })}\n\n`,
+        )
+        res.end()
+      }
+    },
+  })
+  const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+  try {
+    const t1Created = nextFrame(opened.ws, (f) => f.type === 'response.created')
+    const t1Accepted = nextFrame(opened.ws, (f) => f.type === 'response.interrupt.accepted')
+    const t1Incomplete = nextFrame(opened.ws, (f) => f.type === 'response.incomplete')
+    opened.ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'interrupt-turn-1' }] }],
+      }),
+    )
+    await t1Created
+    opened.ws.send(JSON.stringify({ type: 'response.interrupt', previous_response_id: 'resp_live_1' }))
+    await t1Accepted
+    const incompleteFrame = await t1Incomplete
+    assert.equal(incompleteFrame.response?.incomplete_details?.reason, 'interrupted')
+    assert.equal(abortedCount, 0)
+    assert.equal(interruptCalls[0]?.status, 204)
+
+    // Turn 2 resumes from interrupted Turn 1 via previous_response_id AND receives 409 on interrupt without aborting!
+    interruptStatus = 409
+    const t2Created = nextFrame(opened.ws, (f) => f.type === 'response.created' && f.response?.id === 'resp_live_2')
+    const t2Failed = nextFrame(opened.ws, (f) => f.type === 'response.interrupt.failed')
+    const t2Done = nextFrame(opened.ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_live_2')
+    opened.ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_live_1',
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'resume-turn-2' }] }],
+      }),
+    )
+    await t2Created
+    opened.ws.send(JSON.stringify({ type: 'response.interrupt', previous_response_id: 'resp_live_2' }))
+    const failedFrame = await t2Failed
+    const completedFrame = await t2Done
+    assert.equal(failedFrame.previous_response_id, 'resp_live_2')
+    assert.equal(completedFrame.response?.status, 'completed')
+    assert.equal(abortedCount, 0)
+    assert.equal(capturedInputs[1].length, 3)
+  } finally {
+    opened.ws.close()
+    await live.close()
+  }
+})
+
+test('responses-ws pre-dispatch resolves zeroInject via pool SSOT and unified global precedence', async () => {
+  const captured = []
+  const pools = new Map([
+    [
+      'pool_zero',
+      {
+        id: 'pool_zero',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'zero_inject',
+        jev_profile: 'bypass_trusted',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-1', enabled: true }],
+      },
+    ],
+    [
+      'pool_official',
+      {
+        id: 'pool_official',
+        enabled: true,
+        provider_scope: 'anthropic',
+        system_prompt_mode: 'official',
+        jev_profile: 'enforce',
+        members: [{ node_type: 'claude_vm', node_id: 'vm-2', enabled: true }],
+      },
+    ],
+  ])
+  const mockPoolsRepo = {
+    get(id) {
+      return pools.get(id) || null
+    },
+    listBindingsByKey(keyId) {
+      if (keyId === 'key-zero') return [{ pool_id: 'pool_zero', is_default: true }]
+      if (keyId === 'key-official') return [{ pool_id: 'pool_official', is_default: true }]
+      return []
+    },
+  }
+
+  let activeRouting = { websocket: { enabled: true }, compatibility: { persona_preset: 'official_full' } }
+  let activeKeyId = 'key-zero'
+
+  const live = await listen({
+    getRouting: () => activeRouting,
+    poolsRepo: mockPoolsRepo,
+    requireAuth(req) {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: activeKeyId }
+      req.presentedApiKey = 'sk-test'
+      return true
+    },
+    async preDispatch(input) {
+      captured.push({
+        model: input.body?.model,
+        zeroInject: input.zeroInject,
+        poolJevProfile: input.poolJevProfile,
+      })
+      return { action: 'allow' }
+    },
+    async handleProtocol(_req, res) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: {"type":"response.completed","response":{"id":"resp_ws_zi","status":"completed","output":[]}}\n\n')
+    },
+  })
+
+  try {
+    const sendCase = async ({ keyId, compat, model }) => {
+      activeKeyId = keyId
+      activeRouting = { websocket: { enabled: true }, compatibility: compat }
+      const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+      assert.equal(opened.ok, true)
+      try {
+        const done = nextFrame(opened.ws, (f) => f.type === 'response.completed')
+        opened.ws.send(JSON.stringify({ type: 'response.create', model, input: 'hi' }))
+        await done
+      } finally {
+        opened.ws.close()
+      }
+    }
+
+    // 1. Pool zero_inject overrides global official_full
+    await sendCase({ keyId: 'key-zero', compat: { persona_preset: 'official_full' }, model: 'claude-sonnet-5-5' })
+    // 2. Pool official overrides global zero
+    await sendCase({ keyId: 'key-official', compat: { persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 3. Global persona_preset='official' overrides stale persona_inject='zero'
+    await sendCase({
+      keyId: 'key-legacy',
+      compat: { persona_preset: 'official', persona_inject: 'zero' },
+      model: 'claude-sonnet-5-5',
+    })
+    // 4. Global alias persona_preset='0' resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: '0' }, model: 'claude-sonnet-5-5' })
+    // 5. Legacy crag_persona_preset='zero' fallback resolves to zeroInject=true
+    await sendCase({ keyId: 'key-legacy', compat: { crag_persona_preset: 'zero' }, model: 'claude-sonnet-5-5' })
+    // 6. OpenAI model always resolves to zeroInject=false even with global zero
+    await sendCase({ keyId: 'key-legacy', compat: { persona_preset: 'zero' }, model: 'gpt-5.4' })
+
+    assert.deepEqual(captured, [
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: 'bypass_trusted' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: 'enforce' },
+      { model: 'claude-sonnet-5-5', zeroInject: false, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'claude-sonnet-5-5', zeroInject: true, poolJevProfile: null },
+      { model: 'gpt-5.4', zeroInject: false, poolJevProfile: null },
+    ])
+  } finally {
+    await live.close()
+  }
+})
+
+test('createSseJsonBridge retains streamed output_item.done items when terminal output is empty', () => {
+  const bridge = createSseJsonBridge()
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] }
+  const fnCall = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_fc_1',
+    name: 'lookup',
+    arguments: '{"q":"ok"}',
+    status: 'completed',
+  }
+  const customCall = {
+    type: 'custom_tool_call',
+    id: 'ctc_1',
+    call_id: 'call_ctc_1',
+    name: 'exec',
+    input: 'pwd',
+    status: 'completed',
+  }
+  const msg = {
+    type: 'message',
+    id: 'msg_1',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'done' }],
+  }
+
+  // Feed out-of-order output_index and an unfinished output_item.added stub;
+  // terminal response.completed carries output: [] (upstream WS behavior).
+  bridge.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_empty_term', output: [] } })}\n\n`,
+  )
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.output_item.added',
+      output_index: 3,
+      item: { type: 'message', id: 'msg_stub', role: 'assistant', status: 'in_progress', content: [] },
+    })}\n\n`,
+  )
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 2, item: customCall })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: reasoning })}\n\n`)
+  bridge.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 1, item: fnCall })}\n\n`)
+  bridge.push(
+    `data: ${JSON.stringify({
+      type: 'response.completed',
+      response: { id: 'resp_empty_term', status: 'completed', output: [] },
+    })}\n\n`,
+  )
+  bridge.finish()
+
+  const snap = bridge.snapshot()
+  assert.equal(bridge.terminal, 'completed')
+  assert.equal(snap.id, 'resp_empty_term')
+  assert.deepEqual(snap.output, [reasoning, fnCall, customCall])
+
+  // Interrupted response.incomplete with empty output also retains streamed done items.
+  const interrupted = createSseJsonBridge()
+  interrupted.push(
+    `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_int_empty', output: [] } })}\n\n`,
+  )
+  interrupted.push(`data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: msg })}\n\n`)
+  interrupted.push(
+    `data: ${JSON.stringify({
+      type: 'response.incomplete',
+      response: {
+        id: 'resp_int_empty',
+        status: 'incomplete',
+        incomplete_details: { reason: 'interrupted' },
+        output: [],
+      },
+    })}\n\n`,
+  )
+  interrupted.finish()
+  assert.equal(interrupted.terminal, 'incomplete')
+  assert.deepEqual(interrupted.snapshot().output, [msg])
+})
+
+test('previous_response_id replay preserves streamed tool calls when response.completed output is empty', async () => {
+  const hops = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      hops.push(body)
+      const turn = hops.length
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (turn === 1) {
+        res.write(
+          `data: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_tc_1', output: [] } })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              type: 'function_call',
+              id: 'fc_1',
+              call_id: 'call_fn_1',
+              name: 'read_file',
+              arguments: '{"path":"a.txt"}',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.output_item.done',
+            output_index: 1,
+            item: {
+              type: 'custom_tool_call',
+              id: 'ctc_1',
+              call_id: 'call_custom_1',
+              name: 'exec',
+              input: 'ls',
+              status: 'completed',
+            },
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: { id: 'resp_tc_1', status: 'completed', output: [] },
+          })}\n\n`,
+        )
+        res.end()
+        return
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_tc_2',
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, { authorization: 'Bearer sk-test' })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+    ws.send(JSON.stringify({ type: 'response.create', model: 'gpt-5.4', input: 'run tools' }))
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_tc_1',
+        input: [
+          { type: 'function_call_output', call_id: 'call_fn_1', output: 'hello' },
+          { type: 'custom_tool_call_output', call_id: 'call_custom_1', output: 'world' },
+        ],
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_tc_2')
+
+    assert.equal(hops.length, 2)
+    assert.equal(hops[1].previous_response_id, undefined)
+    assert.deepEqual(
+      hops[1].input.map((item) => ({ type: item.type, call_id: item.call_id || null })),
+      [
+        { type: 'message', call_id: null },
+        { type: 'function_call', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call', call_id: 'call_custom_1' },
+        { type: 'function_call_output', call_id: 'call_fn_1' },
+        { type: 'custom_tool_call_output', call_id: 'call_custom_1' },
+      ],
+    )
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('multiplexed WS frame prompt_cache_key isolates mismatched handshake session headers across follow-ups', async () => {
+  const seen = []
+  const live = await listen({
+    routing: ENABLED,
+    requireAuth: allowAuth,
+    async handleProtocol(req, res) {
+      const body = await readJson(req)
+      const n = seen.length + 1
+      seen.push({ headers: { ...req.headers }, body })
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_iso_${n}`,
+            status: 'completed',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `r${n}` }] }],
+          },
+        })}\n\n`,
+      )
+      res.end()
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-upgrade-a',
+      'x-session-id': 'sess-upgrade-a',
+      'x-codex-turn-state': 'turn-state-a',
+      'x-codex-turn-metadata': '{"session_id":"sess-upgrade-a"}',
+      'x-codex-parent-thread-id': 'parent-a',
+      'x-client-request-id': 'creq-upgrade',
+      'user-agent': 'Codex Desktop/test',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    // 1. Frame with different prompt_cache_key strips mismatched upgrade session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-frame-b',
+        input: 'hello b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_1')
+
+    // 2. Follow-up via previous_response_id without repeating prompt_cache_key retains sess-frame-b isolation.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_iso_1',
+        input: 'follow-up b',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_2')
+
+    // 3. Frame with matching prompt_cache_key keeps handshake session/turn headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-upgrade-a',
+        input: 'hello a',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_3')
+
+    // 4. Frame with no body session key keeps handshake headers.
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        input: 'hello default',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_iso_4')
+
+    for (const item of seen) assert.equal(item.headers['x-client-request-id'], undefined)
+    for (const idx of [0, 1]) {
+      assert.equal(seen[idx].headers.session_id, undefined)
+      assert.equal(seen[idx].headers['x-session-id'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-state'], undefined)
+      assert.equal(seen[idx].headers['x-codex-turn-metadata'], undefined)
+      assert.equal(seen[idx].headers['x-codex-parent-thread-id'], undefined)
+      assert.equal(seen[idx].headers['user-agent'], 'Codex Desktop/test')
+      assert.equal(seen[idx].body.prompt_cache_key, 'sess-frame-b')
+    }
+    for (const idx of [2, 3]) {
+      assert.equal(seen[idx].headers.session_id, 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-session-id'], 'sess-upgrade-a')
+      assert.equal(seen[idx].headers['x-codex-turn-state'], 'turn-state-a')
+    }
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+  }
+})
+
+test('real handleProtocol + StickyRouter keeps distinct outbound_session_id per prompt_cache_key on one WS', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-responses-ws-pool-iso-'))
+  writeGptVm(root, 'vm-gpt-a')
+  const stickyRouter = new StickyRouter({
+    dataDir: path.join(root, 'data'),
+    config: { sticky: { enabled: true, mode: 'conversation', ttl_seconds: 3600 } },
+  })
+  const outboundCalls = []
+  const live = await listenWithHandleProtocol(root, {
+    stickyRouter,
+    requestLog: {
+      start: () => ({ request_id: 'ws-iso', t0: Date.now() }),
+      finish() {},
+    },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      recordUsage() {},
+      release() {},
+    },
+    codexOps: {
+      streamCodexKernel: async ({ body, envelope, onEvent }) => {
+        const idx = outboundCalls.length + 1
+        outboundCalls.push({
+          promptCacheKey: body?.prompt_cache_key,
+          outboundSessionId: envelope?.session?.session_id,
+          headerSessionId: envelope?.headers?.['session-id'],
+        })
+        await onEvent(`data: {"type":"response.created","response":{"id":"resp_pool_${idx}","output":[]}}\n\n`)
+        await onEvent(
+          `data: {"type":"response.completed","response":{"id":"resp_pool_${idx}","status":"completed","output":[]}}\n\n`,
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
+      },
+    },
+  })
+  try {
+    const opened = await openWs(live.url, {
+      authorization: 'Bearer sk-test',
+      session_id: 'sess-pool-owner',
+    })
+    assert.equal(opened.ok, true)
+    const { ws } = opened
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-1',
+        input: 'turn 1 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_1')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        prompt_cache_key: 'sess-conv-2',
+        input: 'turn 1 conv 2',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_2')
+
+    ws.send(
+      JSON.stringify({
+        type: 'response.create',
+        model: 'gpt-5.4',
+        previous_response_id: 'resp_pool_1',
+        input: 'turn 2 conv 1',
+      }),
+    )
+    await nextFrame(ws, (f) => f.type === 'response.completed' && f.response?.id === 'resp_pool_3')
+
+    assert.equal(outboundCalls.length, 3)
+    assert.ok(outboundCalls[0].outboundSessionId)
+    assert.ok(outboundCalls[1].outboundSessionId)
+    assert.notEqual(outboundCalls[0].outboundSessionId, outboundCalls[1].outboundSessionId)
+    assert.equal(outboundCalls[2].outboundSessionId, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[0].promptCacheKey, outboundCalls[0].outboundSessionId)
+    assert.equal(outboundCalls[1].promptCacheKey, outboundCalls[1].outboundSessionId)
+    ws.close()
+    await once(ws, 'close')
+  } finally {
+    await live.close()
+    stickyRouter.db?.close?.()
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })

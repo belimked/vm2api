@@ -6,6 +6,8 @@
  */
 import { createRequire } from 'node:module'
 import { validTimezone } from '../core/timezone.mjs'
+import { DEFAULT_SLOT_HOME, slotHome } from '../vm/slot-identity.mjs'
+import { nativeCcProjectSlug } from './slot-machine-profile.mjs'
 
 const require = createRequire(import.meta.url)
 const FIXTURE = require('./official-cc-system-2.1.241.json')
@@ -13,8 +15,12 @@ const FIXTURE = require('./official-cc-system-2.1.241.json')
 export const CRS_OFFICIAL_AGENT_IDENTITY = FIXTURE.identity
 export const CRS_OFFICIAL_AGENT_PROMPT = FIXTURE.agent_prompt
 export const CRS_OFFICIAL_CONTINUATION = FIXTURE.continuation
-export const OFFICIAL_SLOT_CWD = '/home/kincli'
+export const OFFICIAL_SLOT_CWD = DEFAULT_SLOT_HOME
 export const MAX_INBOUND_CWD_LEN = 512
+
+export function officialSlotCwd(vm = null) {
+  return vm ? slotHome(vm) : OFFICIAL_SLOT_CWD
+}
 
 /** Official 2.1.296 `DXt`. Must be its own system block for cli-node `mpo` to lift it. */
 export const CRS_REPORTING_OUTCOMES = `# Reporting outcomes
@@ -304,15 +310,24 @@ export function buildOfficialEnvironmentSection(env = {}, { sourceTexts = [], co
   return `${envBlock}\n\n${OFFICIAL_CONTEXT_MANAGEMENT}`
 }
 
-export function buildOfficialContinuationText(env = {}, sourceTexts = [], { overwrite = false } = {}) {
-  const cwd = sanitizeInboundCwd(env.cwd)
+export function buildOfficialContinuationText(env = {}, sourceTexts = [], { overwrite = false, vm = null } = {}) {
+  const mp =
+    (vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null) ||
+    (env?.machineProfile && typeof env.machineProfile === 'object' ? env.machineProfile : null)
+  const sep = mp?.path_sep || (mp?.os_family === 'win32' ? '\\' : '/')
+  const mpDefaultCwd = mp?.work_root ? `${mp.work_root}${sep}workspace` : ''
+  const cwd = sanitizeInboundCwd(env.cwd) || mpDefaultCwd || (vm ? slotHome(vm) : '')
   let body = String(CRS_OFFICIAL_CONTINUATION || '')
-  const slug = officialProjectSlug(cwd)
-  if (cwd && slug) {
-    body = body.replaceAll(
-      '/home/kincli/.claude/projects/-home-kincli/memory/',
-      `${cwd}/.claude/projects/${slug}/memory/`,
-    )
+  let memDir = typeof env.memoryDir === 'string' && env.memoryDir.trim() ? env.memoryDir.trim() : ''
+  if (!memDir && mp?.claude_config_dir && cwd) {
+    memDir = `${mp.claude_config_dir}${sep}projects${sep}${nativeCcProjectSlug(cwd)}${sep}memory${sep}`
+  }
+  if (!memDir && cwd) {
+    const slug = officialProjectSlug(cwd)
+    if (slug) memDir = `${cwd}/.claude/projects/${slug}/memory/`
+  }
+  if (memDir) {
+    body = body.replaceAll('/home/kincli/.claude/projects/-home-kincli/memory/', memDir)
   }
   const envSection = overwrite
     ? buildOverwriteEnvironmentSection({ ...env, cwd })

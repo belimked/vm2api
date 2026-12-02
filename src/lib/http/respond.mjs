@@ -20,15 +20,7 @@ function collectBody(req, maxBytes) {
     const chunks = []
     let size = 0
     let settled = false
-    const fail = (error) => {
-      if (settled) return
-      settled = true
-      req.removeAllListeners('data')
-      req.on('data', () => {})
-      req.resume()
-      reject(error)
-    }
-    req.on('data', (c) => {
+    const onData = (c) => {
       if (settled) return
       size += c.length
       if (size > maxBytes) {
@@ -44,22 +36,55 @@ function collectBody(req, maxBytes) {
         return
       }
       chunks.push(c)
-    })
-    req.on('end', () => {
+    }
+    const onEnd = () => {
       if (settled) return
       settled = true
+      cleanup()
       resolve(Buffer.concat(chunks))
-    })
-    req.on('error', (e) =>
+    }
+    const onError = (e) =>
       fail(
         makeError({
           type: ErrorType.API,
           code: 'request_stream_error',
-          message: String(e.message || e),
+          message: String(e?.message || e),
           status: 400,
         }),
-      ),
-    )
+      )
+    const onAborted = () =>
+      fail(
+        makeError({
+          type: ErrorType.API,
+          code: 'request_aborted',
+          message: 'Request stream aborted before completion',
+          status: 400,
+        }),
+      )
+    const onClose = () => {
+      if (!settled && req.complete === false) onAborted()
+    }
+    const cleanup = () => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      req.off?.('error', onError)
+      req.off?.('aborted', onAborted)
+      req.off?.('close', onClose)
+    }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      req.removeAllListeners?.('data')
+      req.on('data', () => {})
+      req.resume?.()
+      reject(error)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 
@@ -119,26 +144,81 @@ export function applySseSocketTuning(res, { tcpNodelay = true } = {}) {
   }
 }
 
+const OFFICIAL_RESPONSE_HEADER_EXACT = new Set([
+  'request-id',
+  'retry-after',
+  'x-should-retry',
+  'anthropic-organization-id',
+  'anthropic-should-fallback',
+  'cf-ray',
+])
+
+const RESERVED_GATEWAY_HEADERS = new Set([
+  'content-type',
+  'cache-control',
+  'connection',
+  'x-accel-buffering',
+  'x-kin-rewrite',
+  'x-kin-spec-stripped',
+  'x-request-id',
+  'x-kin-request-id',
+  'set-cookie',
+  'transfer-encoding',
+  'content-length',
+])
+
+/**
+ * Extract allowlisted official Anthropic/upstream HTTP response headers for
+ * end-to-end client forwarding without ever overwriting gateway headers
+ * (`x-request-id`, `x-kin-request-id`, `x-kin-rewrite`, `content-type`, CORS).
+ */
+export function extractOfficialResponseHeaders(upstreamHeaders = null) {
+  if (!upstreamHeaders || typeof upstreamHeaders !== 'object' || Array.isArray(upstreamHeaders)) return {}
+  const out = {}
+  for (const [rawKey, rawValue] of Object.entries(upstreamHeaders)) {
+    if (rawValue == null) continue
+    const key = String(rawKey).trim().toLowerCase()
+    if (!key || RESERVED_GATEWAY_HEADERS.has(key)) continue
+    if (!OFFICIAL_RESPONSE_HEADER_EXACT.has(key) && !key.startsWith('anthropic-ratelimit-')) continue
+    const value = Array.isArray(rawValue)
+      ? rawValue
+          .map((item) => String(item ?? '').trim())
+          .filter(Boolean)
+          .join(', ')
+      : String(rawValue).trim()
+    if (!value || /[\r\n]/.test(value)) continue
+    out[key] = value
+  }
+  return out
+}
+
 export function createRespond(cfg, options = {}) {
   const resolveNodelay = () => {
     if (typeof options.tcpNodelay === 'function') return options.tcpNodelay() !== false
     return options.tcpNodelay !== false
   }
 
-  function json(res, status, body) {
+  function json(res, status, body, upstreamHeaders = null) {
     const data = JSON.stringify(body)
+    const forwarded = extractOfficialResponseHeaders(upstreamHeaders)
     const headers = corsHeadersForRequest(requestFromResponse(res), {
+      ...forwarded,
       'content-type': 'application/json; charset=utf-8',
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
-    if (body?.error?.details?.retryable === false) headers['x-should-retry'] = 'false'
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
+    if (body?.error?.details?.retryable === false && !Object.hasOwn(headers, 'x-should-retry')) {
+      headers['x-should-retry'] = 'false'
+    }
     res.writeHead(status, headers)
     res.end(data)
   }
 
-  function writeSSEHeaders(res) {
+  function writeSSEHeaders(res, upstreamHeaders = null) {
+    const forwarded = extractOfficialResponseHeaders(upstreamHeaders)
     const headers = corsHeadersForRequest(requestFromResponse(res), {
+      ...forwarded,
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',
@@ -146,6 +226,7 @@ export function createRespond(cfg, options = {}) {
       'x-kin-rewrite': cfg.rewrite.enabled ? 'on' : 'off',
     })
     if (res._kinRequestId) headers['x-request-id'] = res._kinRequestId
+    if (res._kinSpecStripped) headers['x-kin-spec-stripped'] = res._kinSpecStripped
     res.writeHead(200, headers)
     applySseSocketTuning(res, { tcpNodelay: resolveNodelay() })
   }

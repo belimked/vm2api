@@ -11,6 +11,26 @@ import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { computedUpstreamTransport, inferenceWebsocketEnabled } from './codex-route.mjs'
 import { DEFAULT_MAX_REQUEST_BYTES, inboundBodyLimit } from '../core/config.mjs'
+import { keyScopeFromRequest, resolvePoolAccessForKey } from '../admin/key-scope.mjs'
+import { isDbOpen } from '../db/database.mjs'
+import { ownerScopeFromRequest } from '../admin/resource-owner.mjs'
+import { isOfficialClaudeCodeTraffic } from '../identity/crs-persona.mjs'
+import {
+  CALLER_SESSION_BODY_KEYS,
+  CALLER_SESSION_HEADER_KEYS,
+  CODEX_WINDOW_HEADER_KEY,
+} from '../identity/identity-rewrite.mjs'
+import { resolveInferenceBackend } from '../pool/api-protocol.mjs'
+import { isPoolZeroInjectMode, requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { detectInboundPlatform } from './platform-detect.mjs'
+import {
+  clientBlockErrorOf,
+  projectCandidateAccounts,
+  resolveRiskReposAsync,
+  runUnifiedPreDispatch,
+} from './unified-pre-dispatch.mjs'
+import { CLIENT_OVERLOAD_429_MESSAGE, ErrorType } from '../core/errors.mjs'
+import { SchedulerApiError, SchedulerUnavailableError } from '../scheduler/scheduler-runtime.mjs'
 
 export const RESPONSES_WS_QUEUE_LIMIT = 32
 export const RESPONSES_WS_REPLAY_MAX_ITEMS = 32
@@ -30,10 +50,14 @@ export function responsesWsErrorFrame({
   code,
   message,
   param,
+  details,
   requestId,
 } = {}) {
   const error = { type, code, message }
   if (param) error.param = param
+  if (details && typeof details === 'object' && Object.keys(details).length) {
+    error.details = details
+  }
   const event = { type: 'error', status, error }
   if (requestId) {
     event.request_id = requestId
@@ -165,6 +189,47 @@ function cloneJson(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
+const UPGRADE_SCOPED_SESSION_HEADERS = Object.freeze([
+  ...CALLER_SESSION_HEADER_KEYS,
+  CODEX_WINDOW_HEADER_KEY,
+  'x-codex-turn-state',
+  'x-codex-turn-metadata',
+  'x-codex-parent-thread-id',
+])
+
+function frameBodySessionFields(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null
+  let out = null
+  for (const key of CALLER_SESSION_BODY_KEYS) {
+    const raw = body[key]
+    if (typeof raw === 'string' && raw.trim()) {
+      if (!out) out = {}
+      out[key] = raw.trim()
+    }
+  }
+  return out
+}
+
+function frameBodySessionId(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return ''
+  for (const key of CALLER_SESSION_BODY_KEYS) {
+    const raw = body[key]
+    if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  }
+  return ''
+}
+
+function upgradeHeaderSessionId(headers = {}) {
+  for (const key of CALLER_SESSION_HEADER_KEYS) {
+    const raw = headers[key]
+    const text = Array.isArray(raw) ? raw[0] : raw
+    if (typeof text === 'string' && text.trim()) return text.trim()
+  }
+  const win = headers[CODEX_WINDOW_HEADER_KEY]
+  const winText = Array.isArray(win) ? win[0] : win
+  return typeof winText === 'string' ? winText.trim() : ''
+}
+
 export function normalizeResponsesInput(input) {
   if (typeof input === 'string') {
     return input ? [{ type: 'message', role: 'user', content: input }] : []
@@ -176,6 +241,13 @@ export function normalizeResponsesInput(input) {
 export function expandPreviousResponse(body, snapshot) {
   const next = { ...body }
   delete next.previous_response_id
+  if (!frameBodySessionId(next) && snapshot?.sessionFields && typeof snapshot.sessionFields === 'object') {
+    for (const key of CALLER_SESSION_BODY_KEYS) {
+      if (next[key] == null && typeof snapshot.sessionFields[key] === 'string' && snapshot.sessionFields[key]) {
+        next[key] = snapshot.sessionFields[key]
+      }
+    }
+  }
   next.input = [
     ...normalizeResponsesInput(snapshot.input),
     ...(Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : []),
@@ -209,12 +281,22 @@ export function createConnectionReplay({
     remember(id, snapshot) {
       if (typeof id !== 'string' || !id || !snapshot) return
       forget(id)
+      const sessionFields =
+        snapshot.sessionFields && typeof snapshot.sessionFields === 'object' ? cloneJson(snapshot.sessionFields) : null
       const stored = {
         input: cloneJson(snapshot.input),
         output: Array.isArray(snapshot.output) ? cloneJson(snapshot.output) : [],
+        sessionFields,
         bytes: 0,
       }
-      stored.bytes = Buffer.byteLength(JSON.stringify({ id, input: stored.input, output: stored.output }))
+      stored.bytes = Buffer.byteLength(
+        JSON.stringify({
+          id,
+          input: stored.input,
+          output: stored.output,
+          ...(stored.sessionFields ? { sessionFields: stored.sessionFields } : {}),
+        }),
+      )
       items.set(id, stored)
       order.push(id)
       bytes += stored.bytes
@@ -233,7 +315,15 @@ export function createConnectionReplay({
           }),
         }
       }
-      return { ok: true, known: true, snapshot: { input: stored.input, output: stored.output } }
+      return {
+        ok: true,
+        known: true,
+        snapshot: {
+          input: stored.input,
+          output: stored.output,
+          ...(stored.sessionFields ? { sessionFields: cloneJson(stored.sessionFields) } : {}),
+        },
+      }
     },
   }
 }
@@ -258,7 +348,11 @@ export function createSseJsonBridge() {
   const frames = []
   let terminal = null
   let responseId = null
-  let output = null
+  let terminalOutput = null
+  let fallbackOutput = null
+  const doneItemsByIndex = new Map()
+  const doneItemsUnindexed = []
+  let incompleteReason = null
 
   function takeData() {
     if (!dataLines.length) return null
@@ -272,12 +366,45 @@ export function createSseJsonBridge() {
     const type = parsed.type
     const id = parsed.response?.id
     if (typeof id === 'string' && id) responseId = id
-    if (Array.isArray(parsed.response?.output)) output = parsed.response.output
+    if (
+      type === 'response.output_item.done' &&
+      parsed.item &&
+      typeof parsed.item === 'object' &&
+      !Array.isArray(parsed.item)
+    ) {
+      if (Number.isInteger(parsed.output_index) && parsed.output_index >= 0) {
+        doneItemsByIndex.set(parsed.output_index, parsed.item)
+      } else {
+        doneItemsUnindexed.push(parsed.item)
+      }
+    }
+    if (Array.isArray(parsed.response?.output)) {
+      if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+        terminalOutput = parsed.response.output
+      } else if (type !== 'response.created' && type !== 'response.in_progress' && parsed.response.output.length > 0) {
+        fallbackOutput = parsed.response.output
+      }
+    }
     if (type === 'response.completed') terminal = 'completed'
     else if (type === 'response.failed') terminal = 'failed'
-    else if (type === 'response.incomplete') terminal = 'incomplete'
-    else if (type === 'error') terminal = 'error'
+    else if (type === 'response.incomplete') {
+      terminal = 'incomplete'
+      incompleteReason = parsed.response?.incomplete_details?.reason || null
+    } else if (type === 'error') terminal = 'error'
     frames.push(parsed)
+  }
+
+  function resolvedOutput() {
+    const streamed = [
+      ...[...doneItemsByIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item),
+      ...doneItemsUnindexed,
+    ]
+    if (Array.isArray(terminalOutput) && terminalOutput.length >= streamed.length && terminalOutput.length > 0) {
+      return terminalOutput
+    }
+    if (streamed.length > 0) return streamed
+    if (Array.isArray(fallbackOutput) && fallbackOutput.length > 0) return fallbackOutput
+    return []
   }
 
   function flushEvent() {
@@ -325,7 +452,7 @@ export function createSseJsonBridge() {
     },
     snapshot() {
       if (!responseId) return null
-      return { id: responseId, output: Array.isArray(output) ? output : [] }
+      return { id: responseId, output: resolvedOutput(), incompleteReason }
     },
   }
 }
@@ -340,11 +467,23 @@ function createProtocolReq(upgradeReq, body) {
   req.connection = upgradeReq.socket
   req.complete = false
   req.aborted = false
-  req.headers = {
+  const headers = {
     ...headerMap(upgradeReq.headers),
     'content-type': 'application/json',
     'content-length': String(payload.length),
   }
+  // Never inherit an upgrade-level client request id across individual WS turns.
+  delete headers['x-request-id']
+  delete headers['x-client-request-id']
+  // If a pooled/multiplexed WS frame carries a session key that differs from
+  // the upgrade handshake's session header, drop upgrade-scoped session and
+  // turn-state headers so per-frame routing and stickiness stay isolated.
+  const bodySid = frameBodySessionId(body)
+  const upgradeSid = upgradeHeaderSessionId(headers)
+  if (bodySid && upgradeSid && bodySid !== upgradeSid) {
+    for (const name of UPGRADE_SCOPED_SESSION_HEADERS) delete headers[name]
+  }
+  req.headers = headers
   req.apiKeyKind = upgradeReq.apiKeyKind
   req.apiKeyRecord = upgradeReq.apiKeyRecord
   req.presentedApiKey = upgradeReq.presentedApiKey
@@ -370,7 +509,9 @@ function createProtocolRes() {
   res._headers = {}
   res.writeHead = function writeHead(status, headers) {
     this.statusCode = status
-    this._headers = headers || {}
+    for (const [name, value] of Object.entries(headers || {})) {
+      this._headers[String(name).toLowerCase()] = value
+    }
     this.headersSent = true
   }
   res.setHeader = function setHeader(name, value) {
@@ -424,6 +565,7 @@ function httpErrorToFrame(status, raw) {
       code: err.code || 'invalid_request_error',
       message: err.message || 'request failed',
       param: err.param,
+      details: err.details,
     })
   }
   return responsesWsErrorFrame({
@@ -453,7 +595,20 @@ export function createResponsesWsHandler({
   json,
   getRouting,
   maxBodyBytes = DEFAULT_MAX_REQUEST_BYTES,
+  cfg = null,
+  settings = null,
+  refusalGuards = null,
+  refusalDevices = null,
+  refusalSessions = null,
+  accountQuota = null,
+  apiKeyStore = null,
+  preDispatch = null,
+  schedulerRuntime = null,
+  getSchedulerRuntime = null,
+  poolsRepo = null,
 } = {}) {
+  const resolveSchedulerRuntime = () =>
+    (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
   const wss = new WebSocketServer({ noServer: true, maxPayload: maxBodyBytes })
 
   function handshakeRes(socket) {
@@ -461,9 +616,14 @@ export function createResponsesWsHandler({
       statusCode: 200,
       headersSent: false,
       _headers: {},
+      setHeader(name, value) {
+        this._headers[String(name).toLowerCase()] = value
+      },
       writeHead(status, headers) {
         this.statusCode = status
-        this._headers = headers || {}
+        for (const [name, value] of Object.entries(headers || {})) {
+          this._headers[String(name).toLowerCase()] = value
+        }
         this.headersSent = true
       },
       end(data) {
@@ -504,12 +664,17 @@ export function createResponsesWsHandler({
     let busy = false
     let closed = false
     let currentReq = null
+    let currentRes = null
     let activeResponseId = null
     let activeHopCompleted = false
+    let liveInterrupt = null
 
     const abortCurrent = () => {
       try {
         currentReq?.abort?.()
+      } catch {}
+      try {
+        currentRes?.destroy?.()
       } catch {}
     }
 
@@ -562,10 +727,121 @@ export function createResponsesWsHandler({
           }
           activeResponseId = null
           activeHopCompleted = false
+          liveInterrupt = null
           const req = createProtocolReq(upgradeReq, hopBody)
+          req._responsesWsReplay = previousId ? { previous_response_id: previousId } : {}
+          req._onCodexInterruptReady = (info) => {
+            if (currentReq === req && !activeHopCompleted) liveInterrupt = info
+          }
+          const activeRt = resolveSchedulerRuntime()
+          if (activeRt) req._schedulerRuntime = activeRt
           currentReq = req
+
+          // Frame-level pre-dispatch JEV gate: every `response.create` frame
+          // must clear JEV BEFORE handleProtocol/slot admission. Blocked frames
+          // receive a standardized WS error frame while the socket stays alive.
+          const detected = detectInboundPlatform(hopBody?.model)
+          const framePlatform = detected?.ok ? detected.platform : ''
+          const rawBackend = resolveInferenceBackend(req)
+          const frameBackend = rawBackend === 'api' ? 'api' : 'oauth'
+          const frameKeyScope = keyScopeFromRequest(req)
+          const frameOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
+          const frameCandidates =
+            frameBackend === 'api' || !cfg?.paths?.project
+              ? null
+              : projectCandidateAccounts({
+                  projectRoot: cfg.paths.project,
+                  keyScope: frameKeyScope,
+                  ownerScope: frameOwnerScope,
+                  platform: framePlatform,
+                  accountQuota,
+                })
+          const frameChannel =
+            framePlatform === 'gemini' ? 'gemini' : framePlatform === 'openai' ? 'openai' : 'anthropic'
+          let frameEffectivePool = req._poolAccess?.effectivePool || null
+          if (!frameEffectivePool && (poolsRepo || isDbOpen())) {
+            try {
+              const access = resolvePoolAccessForKey({
+                key: req.apiKeyRecord || null,
+                apiKeyKind: req.apiKeyKind || null,
+                requestedPoolId: requestedPoolIdFromHeaders(req.headers),
+                model: hopBody?.model || null,
+                poolsRepo,
+                ownerScope: frameOwnerScope,
+              })
+              if (access?.ok) frameEffectivePool = access.effectivePool || null
+            } catch {}
+          }
+          const zeroInject = isPoolZeroInjectMode(frameEffectivePool, routing, {
+            nodeProvider: framePlatform || frameChannel,
+          })
+          const official = isOfficialClaudeCodeTraffic(req.headers, hopBody)
+          const riskState = await resolveRiskReposAsync({ settings, refusalGuards, refusalDevices, refusalSessions })
+          const preDispatchInput = {
+            req,
+            inbound: hopBody,
+            body: hopBody,
+            headers: req.headers,
+            official,
+            zeroInject,
+            distillRules: cfg?.distill,
+            policy: riskState.policy,
+            settings,
+            repo: riskState.repo,
+            devices: riskState.devices,
+            sessions: riskState.sessions,
+            candidateAccounts: frameCandidates,
+            poolJevProfile:
+              frameEffectivePool?.jev_profile || req.poolJevProfile || req.apiKeyRecord?.jev_profile || null,
+            channel: frameChannel,
+            backend: frameBackend,
+            openaiPlatform: framePlatform === 'openai',
+          }
+          let frameDecision = null
+          try {
+            frameDecision =
+              typeof preDispatch === 'function'
+                ? await preDispatch(preDispatchInput)
+                : await runUnifiedPreDispatch(preDispatchInput)
+          } catch (error) {
+            console.warn('[responses-ws] pre-dispatch gate error', error?.code || error?.name || 'unknown_error')
+            currentReq = null
+            const panelDiagnostics =
+              req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+            sendFrame(
+              ws,
+              responsesWsErrorFrame({
+                status: panelDiagnostics ? 503 : 429,
+                type: ErrorType.OVERLOADED,
+                code: 'policy_gate_error',
+                message: panelDiagnostics ? 'Pre-dispatch policy check failed' : CLIENT_OVERLOAD_429_MESSAGE,
+                ...(!panelDiagnostics ? { details: { retry_after_sec: 1 } } : {}),
+              }),
+            )
+            continue
+          }
+          if (closed) return
+          if (frameDecision?.action === 'block') {
+            currentReq = null
+            const clientErr = clientBlockErrorOf(frameDecision)
+            sendFrame(
+              ws,
+              responsesWsErrorFrame({
+                status: clientErr.status,
+                type: clientErr.type,
+                code: clientErr.code,
+                message: clientErr.message,
+                details: clientErr.details,
+                requestId: clientErr.requestId,
+              }),
+            )
+            continue
+          }
+          if (frameDecision) req._preDispatchDecision = frameDecision
+
           let hopClientAborted = false
           const res = createProtocolRes()
+          currentRes = res
           const bridge = createSseJsonBridge()
           let jsonBody = ''
           const flushBridge = () => {
@@ -592,18 +868,66 @@ export function createResponsesWsHandler({
           } catch (error) {
             console.warn('[responses-ws] request failed', error?.code || error?.name || 'unknown_error')
             if (!res.writableEnded) res.end()
-            sendFrame(
-              ws,
-              responsesWsErrorFrame({
-                status: 500,
-                type: 'api_error',
-                code: 'api_error',
-                message: 'Responses request failed',
-              }),
-            )
+            const wsPanelDiag =
+              req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+            if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
+              sendFrame(
+                ws,
+                responsesWsErrorFrame({
+                  status: wsPanelDiag ? 503 : 429,
+                  type: wsPanelDiag ? 'api_error' : ErrorType.OVERLOADED,
+                  code: 'scheduler_unavailable',
+                  message: wsPanelDiag
+                    ? error?.message || 'Rust scheduler sidecar is unavailable'
+                    : CLIENT_OVERLOAD_429_MESSAGE,
+                  details: { retry_after_sec: 1 },
+                }),
+              )
+            } else if (error instanceof SchedulerApiError) {
+              const rawStatus = error.status || 503
+              const status = !wsPanelDiag && rawStatus === 503 ? 429 : rawStatus
+              sendFrame(
+                ws,
+                responsesWsErrorFrame({
+                  status,
+                  type:
+                    !wsPanelDiag && rawStatus === 503
+                      ? ErrorType.OVERLOADED
+                      : status === 429
+                        ? 'rate_limit_error'
+                        : status === 403
+                          ? 'permission_error'
+                          : status === 422
+                            ? 'invalid_request_error'
+                            : 'api_error',
+                  code: error.code || 'scheduler_error',
+                  message:
+                    !wsPanelDiag && rawStatus === 503
+                      ? CLIENT_OVERLOAD_429_MESSAGE
+                      : error.message || 'scheduler request rejected',
+                  ...(error.retryAfterSec
+                    ? { details: { retry_after_sec: error.retryAfterSec } }
+                    : !wsPanelDiag && rawStatus === 503
+                      ? { details: { retry_after_sec: 1 } }
+                      : {}),
+                }),
+              )
+            } else {
+              sendFrame(
+                ws,
+                responsesWsErrorFrame({
+                  status: 500,
+                  type: 'api_error',
+                  code: 'api_error',
+                  message: 'Responses request failed',
+                }),
+              )
+            }
             continue
           } finally {
             currentReq = null
+            currentRes = null
+            liveInterrupt = null
           }
           if (closed) return
           bridge.finish()
@@ -613,13 +937,20 @@ export function createResponsesWsHandler({
             sendFrame(ws, httpErrorToFrame(res.statusCode, jsonBody))
             continue
           }
-          if (bridge.terminal === 'completed') {
-            const snap = bridge.snapshot()
-            // A warmup settles with an id the client may continue from, so it
-            // enters the replay cache like any other hop. The cache still lives
-            // only on this connection: `store` never turns into persistence.
+          const snap = bridge.snapshot()
+          if (
+            bridge.terminal === 'completed' ||
+            (bridge.terminal === 'incomplete' && snap?.incompleteReason === 'interrupted')
+          ) {
+            // Completed turns and interrupted turns with final output enter the
+            // connection replay cache so follow-ups keep an exact verified prefix.
             if (snap) {
-              replay.remember(snap.id, { input: hopBody.input, output: snap.output })
+              const sessionFields = frameBodySessionFields(hopBody)
+              replay.remember(snap.id, {
+                input: hopBody.input,
+                output: snap.output,
+                ...(sessionFields ? { sessionFields } : {}),
+              })
             }
             continue
           }
@@ -673,6 +1004,46 @@ export function createResponsesWsHandler({
         const targetId = interruptTargetResponseId(clientMessage.value)
         const shouldAbort =
           currentReq && !activeHopCompleted && (!targetId || (activeResponseId && targetId === activeResponseId))
+        if (shouldAbort && liveInterrupt && activeResponseId) {
+          const handle = liveInterrupt
+          const targetRespId = activeResponseId
+          const rawFrame = clientMessage.value
+          handle
+            .interrupt(targetRespId)
+            .then((outcome) => {
+              if (closed) return
+              if (
+                outcome?.accepted === true ||
+                (outcome?.ok && outcome?.accepted !== false && outcome?.status !== 409)
+              ) {
+                return
+              }
+              if (outcome?.status === 409) {
+                if (!activeHopCompleted && currentReq) {
+                  sendFrame(ws, {
+                    type: 'response.interrupt.failed',
+                    ...(rawFrame.previous_response_id
+                      ? { previous_response_id: rawFrame.previous_response_id }
+                      : { response_id: targetRespId }),
+                    error: {
+                      type: 'invalid_request_error',
+                      code: 'interrupt_unavailable',
+                      message: 'Active upstream WebSocket cannot forward interrupt',
+                    },
+                  })
+                }
+                return
+              }
+              if (!activeHopCompleted && currentReq) abortCurrent()
+              sendFrame(ws, responseInterruptAcceptedFrame(rawFrame))
+            })
+            .catch(() => {
+              if (closed) return
+              if (!activeHopCompleted && currentReq) abortCurrent()
+              sendFrame(ws, responseInterruptAcceptedFrame(rawFrame))
+            })
+          return
+        }
         if (shouldAbort) abortCurrent()
         sendFrame(ws, responseInterruptAcceptedFrame(clientMessage.value))
         return

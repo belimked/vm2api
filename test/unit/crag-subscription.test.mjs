@@ -458,11 +458,13 @@ test('redemption accepts the device UUID the panel shows, as well as the hashed 
 
 test('retiring a host drops its local rights and reports what can be carried over', async (t) => {
   let issued
+  let unbound = false
   const seen = []
   const { root, publicDir, connect } = standaloneHost(t, async (url, { body }) => {
     const action = url.slice(url.lastIndexOf('/') + 1)
     seen.push(action)
     if (action === 'unbind') {
+      unbound = true
       return Response.json({
         ok: true,
         data: {
@@ -471,6 +473,9 @@ test('retiring a host drops its local rights and reports what can be carried ove
           cooldown_until: Math.floor(Date.now() / 1000) + 604800,
         },
       })
+    }
+    if (unbound) {
+      return Response.json({ ok: false, error: { code: 'not_found' } }, { status: 404 })
     }
     issued ??= issueHostEntitlement(root, JSON.parse(body).host_id, { slot_limit: 2 })
     return Response.json({ ok: true, data: { entitlement: issued.code, ...issued.claims } })
@@ -2025,6 +2030,7 @@ test('a lost renewal response suspends real control admission until restart repl
   const service = connect()
   assert.deepEqual(await service.status(), {
     ready: true,
+    host_id: service.deviceIdentity().hostId,
     // Identity travels with every status: the panel shows it, and an identity
     // fault is only diagnosable with its source. Derived here rather than
     // hardcoded because the fixture's machine-id is random per run.
@@ -3398,4 +3404,418 @@ test('crag subscription route scopes claim-by-order error copy away from other a
   )
   assert.equal(claimConflict.body.error.code, 'request_conflict')
   assert.match(claimConflict.body.error.message, /already recorded/i)
+})
+
+test('rebuildDeviceIdentity generates a fresh identity when hardware sources still collide', (t) => {
+  const { root, publicDir, connect } = standaloneHost(t)
+  const service = connect()
+  const original = service.deviceIdentity()
+  fs.mkdirSync(publicDir, { recursive: true, mode: 0o755 })
+  fs.writeFileSync(path.join(publicDir, 'host_id'), original.hostId, { mode: 0o644 })
+
+  const rebuilt = service.rebuildDeviceIdentity({ reason: 'host_id_collision' })
+  assert.equal(rebuilt.source, 'generated')
+  assert.notEqual(rebuilt.hostId, original.hostId)
+  assert.equal(service.deviceIdentity().hostId, rebuilt.hostId)
+  assert.equal(service.deviceIdentity().uuid, rebuilt.uuid)
+})
+
+test('redeem and claimByOrder automatically rebuild a colliding host_id and retry once', async (t) => {
+  const seenRedeemHosts = []
+  const seenClaimHosts = []
+  let collidingHostId
+  const { root, privateDir, connect } = standaloneHost(t, async (url, { body }) => {
+    const action = url.slice(url.lastIndexOf('/') + 1)
+    const request = JSON.parse(body)
+    if (action === 'redeem') {
+      seenRedeemHosts.push(request.host_id)
+      if (request.host_id === collidingHostId) {
+        return Response.json({ ok: false, error: { code: 'auth_forbidden' } }, { status: 403 })
+      }
+      const issued = issueHostEntitlement(root, request.host_id, { slot_limit: 2, revision: 1 })
+      return Response.json({ ok: true, data: { entitlement: issued.code, ...issued.claims } })
+    }
+    if (action === 'claim-by-order') {
+      seenClaimHosts.push(request.host_id)
+      if (request.host_id === collidingHostId) {
+        return Response.json({ ok: false, error: { code: 'auth_forbidden' } }, { status: 403 })
+      }
+      const issued = issueHostEntitlement(root, request.host_id, { slot_limit: 3, revision: 1 })
+      return Response.json({ ok: true, data: { entitlement: issued.code, ...issued.claims } })
+    }
+    if (action === 'recover') {
+      return Response.json({ ok: false, error: { code: 'auth_forbidden' } }, { status: 403 })
+    }
+    return Response.json({ ok: false, error: { code: 'not_found' } }, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  const { issuerId, payloadKeyId } = cragTargetIds(root)
+  fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'deploy/payload.json'),
+    JSON.stringify({ crag_authorization: { issuer_public_key_id: issuerId, payload_key_id: payloadKeyId } }),
+  )
+  const service = connect()
+
+  // Seed a host that already activated once and then hits a confirmed host_id_collision.
+  await service.redeem(voucher())
+  collidingHostId = service.deviceIdentity().hostId
+  fs.writeFileSync(path.join(privateDir, 'credential'), crypto.randomBytes(32).toString('base64url'), { mode: 0o600 })
+
+  const redeemed = await service.redeem(voucher())
+  assert.equal(redeemed.slot_limit, 2)
+  assert.equal(seenRedeemHosts.length, 3, 'initial redeem + colliding attempt + rebuilt retry')
+  assert.equal(seenRedeemHosts[1], collidingHostId)
+  assert.notEqual(seenRedeemHosts[2], collidingHostId)
+  assert.equal(service.deviceIdentity().hostId, seenRedeemHosts[2])
+
+  // Same automatic rebuild on claimByOrder when colliding.
+  collidingHostId = service.deviceIdentity().hostId
+  fs.writeFileSync(path.join(privateDir, 'credential'), crypto.randomBytes(32).toString('base64url'), { mode: 0o600 })
+  const claimed = await service.claimByOrder('order-collision-1')
+  assert.equal(claimed.slot_limit, 3)
+  assert.equal(seenClaimHosts.length, 2)
+  assert.equal(seenClaimHosts[0], collidingHostId)
+  assert.notEqual(seenClaimHosts[1], collidingHostId)
+  assert.equal(service.deviceIdentity().hostId, seenClaimHosts[1])
+})
+
+test('rebuild-identity panel route invokes subscription.rebuildIdentity with empty JSON body', async () => {
+  let called = 0
+  const handler = createCragSubscriptionHandler({
+    subscription: {
+      rebuildIdentity: async () => {
+        called++
+        return { ready: true, state: 'unredeemed', device_uuid: '11111111-2222-3333-4444-555555555555' }
+      },
+    },
+    json: (_, status, body) => ({ status, body }),
+    readRawBody: (req) => Buffer.from(req.rawBody || '{}'),
+  })
+  const route = cragSubscriptionRoute('POST', '/api/panel/crag-subscription/rebuild-identity')
+  assert.deepEqual(route, { action: 'rebuild-identity' })
+  const res = { setHeader() {} }
+  const req = {
+    panelUser: 'owner',
+    panelRole: 'admin',
+    headers: { host: 'localhost', origin: 'http://localhost', 'content-type': 'application/json' },
+    rawBody: '{}',
+  }
+  const reply = await handler(req, res, route)
+  assert.equal(reply.status, 200)
+  assert.equal(called, 1)
+  assert.equal(reply.body.data.state, 'unredeemed')
+
+  const invalid = await handler({ ...req, rawBody: JSON.stringify({ extra: true }) }, res, route)
+  assert.equal(invalid.status, 400)
+  assert.equal(called, 1)
+})
+
+test('direct-credit pull via status() activates an unredeemed host without Bearer and upgrades revisions', async (t) => {
+  let remoteRights
+  const seenAuth = []
+  const { root, publicDir, connect } = standaloneHost(t, async (url, { body, headers }) => {
+    const action = url.slice(url.lastIndexOf('/') + 1)
+    seenAuth.push([action, headers.authorization ?? null])
+    const req = JSON.parse(body)
+    if (action === 'status') {
+      if (!remoteRights) return Response.json({ ok: false, error: { code: 'not_found' } }, { status: 404 })
+      return Response.json({
+        ok: true,
+        data: { entitlement: remoteRights.code, ...remoteRights.claims, used_slots: 0 },
+      })
+    }
+    return Response.json({ ok: false, error: { code: 'not_found' } }, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  const service = connect()
+  const hostId = service.purchaseDeviceId()
+
+  // Unredeemed host with 404 stays unredeemed without writing local entitlement.
+  const empty = await service.status()
+  assert.equal(empty.state, 'unredeemed')
+  assert.equal(empty.host_id, hostId)
+  assert.equal(seenAuth[0][1], null, 'unredeemed status pull sends no Bearer header')
+  assert.equal(fs.existsSync(path.join(publicDir, 'entitlement.code')), false)
+
+  // Direct credit lands at Authority -> status() pulls signed entitlement rev 1 automatically.
+  remoteRights = issueHostEntitlement(root, hostId, { revision: 1, slot_limit: 4 })
+  const credited = await service.status()
+  assert.equal(credited.state, 'active')
+  assert.equal(credited.slot_limit, 4)
+  assert.equal(credited.revision, 1)
+  assert.equal(fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8'), remoteRights.code)
+
+  // Second purchase stacks slots at Authority (rev 2) -> status() upgrades local entitlement automatically.
+  remoteRights = issueHostEntitlement(root, hostId, { revision: 2, slot_limit: 9 })
+  const stacked = await service.status()
+  assert.equal(stacked.state, 'active')
+  assert.equal(stacked.slot_limit, 9)
+  assert.equal(stacked.revision, 2)
+})
+
+test('cloud orders and whole-host migration work via host_id or device UUID and expose panel routes', async (t) => {
+  const fromHost = '1'.repeat(64)
+  let migratedPayload
+  const { root, publicDir, connect } = standaloneHost(t, async (url, { body, headers }) => {
+    const action = url.slice(url.lastIndexOf('/') + 1)
+    const req = JSON.parse(body)
+    if (action === 'orders') {
+      assert.equal(headers.authorization, undefined)
+      return Response.json({
+        ok: true,
+        data: {
+          host_id: req.host_id,
+          product: 'crag-v2',
+          orders: [
+            {
+              order_id: 'ord-1',
+              order_kind: 'purchase',
+              sku: 'starter-1m',
+              slot_limit: 2,
+              months: 1,
+              amount_minor: 2900,
+              subtotal_minor: 2900,
+              discount_minor: 0,
+              payment_method: 'alipay',
+              original_host_id: req.host_id,
+              current_host_id: req.host_id,
+              status: 'active',
+              paid_at: 1700000000,
+              granted_at: 1700000000,
+              expires_at: 1900000000,
+              created_at: 1700000000,
+            },
+          ],
+          vouchers: [{ code_id: 'c-1', slot_limit: 2, months: 1, status: 'active' }],
+          total: 1,
+          limit: req.limit,
+          offset: req.offset,
+        },
+      })
+    }
+    if (action === 'migrate') {
+      migratedPayload = req
+      const rights = issueHostEntitlement(root, req.to_host_id, { revision: 3, slot_limit: 6 })
+      return Response.json({
+        ok: true,
+        data: {
+          from_host_id: req.from_host_id,
+          to_host_id: req.to_host_id,
+          migrated_vouchers: 2,
+          migrated_orders: 3,
+          rights: { entitlement: rights.code, ...rights.claims, used_slots: 0 },
+        },
+      })
+    }
+    return Response.json({ ok: false, error: { code: 'not_found' } }, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  const service = connect()
+  const toHost = service.purchaseDeviceId()
+
+  const handler = createCragSubscriptionHandler({
+    subscription: service,
+    json: (_, status, body) => ({ status, body }),
+    readRawBody: (req) => Buffer.from(req.rawBody || '{}'),
+  })
+  const baseReq = {
+    panelUser: 'owner',
+    panelRole: 'admin',
+    headers: { host: 'localhost', origin: 'http://localhost', 'content-type': 'application/json' },
+  }
+  const res = { setHeader() {} }
+
+  const ordersRoute = cragSubscriptionRoute('GET', '/api/panel/crag-subscription/orders')
+  const ordersRes = await handler(
+    { ...baseReq, url: '/api/panel/crag-subscription/orders?limit=20&offset=0' },
+    res,
+    ordersRoute,
+  )
+  assert.equal(ordersRes.status, 200)
+  assert.equal(ordersRes.body.data.host_id, toHost)
+  assert.equal(ordersRes.body.data.orders.length, 1)
+  assert.equal(ordersRes.body.data.orders[0].amount_minor, 2900)
+
+  const migrateRoute = cragSubscriptionRoute('POST', '/api/panel/crag-subscription/migrate')
+  const selfMigrate = await handler(
+    { ...baseReq, rawBody: JSON.stringify({ from_host_id: toHost, proof: 'ord-1' }) },
+    res,
+    migrateRoute,
+  )
+  assert.equal(selfMigrate.status, 400)
+
+  // Bare migration without ownership proof must be rejected before calling Authority.
+  const noProofMigrate = await handler(
+    { ...baseReq, rawBody: JSON.stringify({ from_host_id: fromHost }) },
+    res,
+    migrateRoute,
+  )
+  assert.equal(noProofMigrate.status, 400)
+
+  const migratedRes = await handler(
+    { ...baseReq, rawBody: JSON.stringify({ from_host_id: fromHost, proof: 'ord-1' }) },
+    res,
+    migrateRoute,
+  )
+  assert.equal(migratedRes.status, 200)
+  assert.equal(migratedPayload.from_host_id, fromHost)
+  assert.equal(migratedPayload.to_host_id, toHost)
+  assert.equal(migratedPayload.proof_order_id, 'ord-1')
+  assert.equal(migratedRes.body.data.migrated_vouchers, 2)
+  assert.equal(migratedRes.body.data.migrated_orders, 3)
+  assert.equal(migratedRes.body.data.status.state, 'active')
+  assert.equal(migratedRes.body.data.status.slot_limit, 6)
+  assert.equal(fs.existsSync(path.join(publicDir, 'entitlement.code')), true)
+})
+
+test('startup recovery with nothing pending takes no lock and republishes no guest', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-recover-idle-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = path.join(root, 'machine-id')
+  fs.writeFileSync(source, crypto.randomBytes(16).toString('hex'), { mode: 0o600 })
+  fs.mkdirSync(path.dirname(path.dirname(cragSubscriptionPublicDirectory(root))), { recursive: true })
+  seedEncryptedPackage(root)
+  let listed = 0
+  let fetched = 0
+  const service = createCragSubscription({
+    projectRoot: root,
+    machineIdFile: source,
+    listTargets: () => {
+      listed += 1
+      return [{ id: 'vm-1', runtime: { kind: 'kvm' }, status: 'running' }]
+    },
+    assertReady: () => true,
+    fetchImpl: async () => {
+      fetched += 1
+      return new Response(null, { status: 503 })
+    },
+  })
+  // Concurrent calls: a held exclusive lock would reject the second with crag_subscription_busy.
+  await Promise.all([service.recover(), service.recover()])
+  assert.equal(listed, 0, 'no slot inventory / guest republish on an idle restart')
+  assert.equal(fetched, 0, 'no Authority call on an idle restart')
+})
+
+test('status/refresh entitlement updates push to running local KVM and remote cluster slots, and resyncSlotBinding forces single-slot sync', async (t) => {
+  const localVm = {
+    id: 'vm-push-kvm',
+    dataplane: 'crag',
+    status: 'running',
+    runtime: { type: 'kvm' },
+    fingerprint: { guest_machine_id: crypto.randomBytes(16).toString('hex') },
+  }
+  const remoteVm = {
+    id: 'vm-push-cluster',
+    node_id: 'node-remote-1',
+    dataplane: 'crag',
+    status: 'running',
+    runtime: { type: 'docker' },
+    fingerprint: { guest_machine_id: crypto.randomBytes(16).toString('hex') },
+  }
+  let rights
+  let statusRev = 1
+  const { root, connect, publicDir } = standaloneHost(t, async (url, { body }) => {
+    const req = JSON.parse(body)
+    if (url.endsWith('/redeem')) {
+      rights = issueHostEntitlement(root, req.host_id, { slot_limit: 4, revision: 1 })
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 0 } })
+    }
+    if (url.endsWith('/bind')) {
+      const seat = req.machine_code.includes(localVm.id) ? 1 : 2
+      const permit = issueSlotPermit(root, req.machine_code, req.host_id, { seat })
+      return Response.json({
+        ok: true,
+        data: { entitlement: rights.code, ...rights.claims, used_slots: seat, seat, slot_permit: permit.code },
+      })
+    }
+    if (url.endsWith('/status')) {
+      if (statusRev > rights.claims.revision) {
+        rights = issueHostEntitlement(root, req.host_id, { slot_limit: 4, revision: statusRev })
+      }
+      return Response.json({ ok: true, data: { entitlement: rights.code, ...rights.claims, used_slots: 2 } })
+    }
+    return new Response(null, { status: 404 })
+  })
+  seedEncryptedPackage(root)
+  for (const vm of [localVm, remoteVm]) {
+    fs.mkdirSync(path.join(root, 'vms', vm.id), { recursive: true })
+    fs.writeFileSync(path.join(root, 'vms', vm.id, 'machine-id'), `${vm.fingerprint.guest_machine_id}\n`)
+  }
+  const kvmPushes = []
+  const clusterPushes = []
+  const service = connect({
+    listTargets: () => [localVm, remoteVm],
+    assertReady: () => true,
+    blockKvmBinding: async () => true,
+    publishKvmBinding: async (_root, vm, opts) => {
+      const ent = fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8').trim()
+      kvmPushes.push({ vmId: vm.id, force: Boolean(opts?.force), ent })
+      return true
+    },
+    publishClusterBinding: async (_root, vm, _session, opts) => {
+      const ent = fs.readFileSync(path.join(publicDir, 'entitlement.code'), 'utf8').trim()
+      clusterPushes.push({ vmId: vm.id, force: Boolean(opts?.force), ent })
+      return true
+    },
+  })
+
+  await service.redeem(voucher())
+  await service.bind(localVm)
+  await service.bind(remoteVm)
+  assert.ok(
+    clusterPushes.some((p) => p.vmId === remoteVm.id),
+    'exclusive bind pushes to running remote cluster slot',
+  )
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 1. Panel status() sees Authority revision 2 -> updates disk and pushes to both local KVM and remote cluster.
+  statusRev = 2
+  const st = await service.status()
+  assert.equal(st.revision, 2)
+  assert.equal(kvmPushes.length, 1)
+  assert.equal(kvmPushes[0].vmId, localVm.id)
+  assert.equal(kvmPushes[0].ent, rights.code)
+  assert.equal(clusterPushes.length, 1)
+  assert.equal(clusterPushes[0].vmId, remoteVm.id)
+  assert.equal(clusterPushes[0].ent, rights.code)
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 2. Expired local entitlement refreshed by background refreshExpiredEntitlement() -> pushes revision 3 to both slots.
+  const expired = issueHostEntitlement(root, rights.claims.host_id, {
+    slot_limit: 4,
+    revision: 2,
+    issued_at: Math.floor(Date.now() / 1000) - 300,
+    expires_at: Math.floor(Date.now() / 1000) - 60,
+  })
+  fs.writeFileSync(path.join(publicDir, 'entitlement.code'), expired.code)
+  statusRev = 3
+  const refreshed = await service.refreshExpiredEntitlement()
+  assert.equal(refreshed.claims.revision, 3)
+  assert.equal(kvmPushes.length, 1)
+  assert.equal(kvmPushes[0].ent, rights.code)
+  assert.equal(clusterPushes.length, 1)
+  assert.equal(clusterPushes[0].ent, rights.code)
+  kvmPushes.length = 0
+  clusterPushes.length = 0
+
+  // 3. On-error resyncSlotBinding() forces sync on the requested slot only (force: true).
+  const resyncLocal = await service.resyncSlotBinding({ vm: localVm })
+  assert.equal(resyncLocal.ok, true)
+  assert.equal(resyncLocal.reason, 'synced')
+  assert.deepEqual(
+    kvmPushes.map((p) => [p.vmId, p.force]),
+    [[localVm.id, true]],
+  )
+  assert.equal(clusterPushes.length, 0)
+
+  const resyncRemote = await service.resyncSlotBinding({ vm: remoteVm })
+  assert.equal(resyncRemote.ok, true)
+  assert.equal(resyncRemote.reason, 'synced')
+  assert.deepEqual(
+    clusterPushes.map((p) => [p.vmId, p.force]),
+    [[remoteVm.id, true]],
+  )
 })
