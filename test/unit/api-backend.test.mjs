@@ -54,7 +54,6 @@ import {
 } from '../../src/lib/pool/api-protocol.mjs'
 import { OFFICIAL_CLAUDE_CLI_UA } from '../../src/lib/identity/vm-identity.mjs'
 import { createClaudeMessageAssembler, applyClaudeSSELineToMessage } from '../../src/lib/protocol/convert.mjs'
-import { createToolUseGate, readToolUseGateConfig } from '../../src/lib/protocol/tool-use-gate.mjs'
 
 const unixTest = process.platform === 'win32' ? test.skip : test
 
@@ -1545,6 +1544,64 @@ test('one-shot test call skips the session seat but keeps its sticky key', async
   }
 })
 
+test('session side-call skips the session seat only mid-conversation; first turns keep it', async () => {
+  const { dir, router } = realStickyRouter()
+  const ccSystem = [
+    { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.325.4eb; cc_entrypoint=cli' },
+    { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+  ]
+  const sideBody = (session) =>
+    sessionBody(
+      { device_id: 'dev-side', session_id: session },
+      {
+        max_tokens: 64,
+        system: ccSystem,
+        // Text sits between the one-shot probe cap (64) and the side-call cap
+        // (200) so ONLY the new isSessionSideCall branch matches it.
+        messages: [{ role: 'user', content: 'Generate a concise but descriptive title for the current work session' }],
+      },
+    )
+  try {
+    // Accepted boundary (review finding): a CC first turn matches the side-call
+    // shape and goes seatless too. The cost is bounded — turn 2 re-establishes
+    // the pin on commit, so only the hop-1 cache continuation is lost. The cap
+    // (120) keeps real opening prompts above the threshold.
+    const first = await captureRunOpts({ body: sideBody('sess-fresh'), stickyRouter: router })
+    assert.equal(first.skipSessionSeat, true)
+    // A real follow-up turn carries the tool_result of the previous turn and
+    // must never be misjudged as a side-call.
+    const turn = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        {
+          system: ccSystem,
+          messages: [
+            { role: 'user', content: 'run it' },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(turn.skipSessionSeat, false)
+    // A plain single-turn user message without the CC preamble keeps the seat
+    // (short enough to dodge isShortProbeRequest, too long for a side-call).
+    const person = await captureRunOpts({
+      body: sessionBody(
+        { device_id: 'dev-side', session_id: 'pinned' },
+        { max_tokens: 64, messages: [{ role: 'user', content: 'please refactor the scheduler module and explain every single change' }] },
+      ),
+      stickyRouter: router,
+    })
+    assert.equal(person.skipSessionSeat, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Responses API backend keeps parallel done-only tools in one stream state', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-tools-'))
   const socket = path.join(root, 'run', 'api-kernel.sock')
@@ -1981,121 +2038,6 @@ unixTest('API OpenAI flushes buffered metadata with the first real output', asyn
   assert.match(run.wire, /response\.queued/)
   assert.match(run.wire, /response\.output_text\.delta/)
   assert.match(run.wire, /response\.completed/)
-})
-
-async function runGatedAnthropicApiFixture(events) {
-  const tempBase = path.resolve('.tmp')
-  fs.mkdirSync(tempBase, { recursive: true })
-  const root = fs.mkdtempSync(path.join(tempBase, 'api-tool-gate-'))
-  const socket = path.join(root, 'run', 'api-kernel.sock')
-  fs.mkdirSync(path.dirname(socket), { recursive: true })
-  const kernel = http.createServer((req, response) => {
-    req.resume()
-    req.on('end', () => {
-      response.writeHead(200, { 'content-type': 'text/event-stream' })
-      response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
-    })
-  })
-  let listening = false
-  let wire = ''
-  const res = {
-    headersSent: false,
-    write(chunk) { wire += chunk },
-  }
-  try {
-    await new Promise((resolve, reject) => {
-      kernel.once('error', reject)
-      kernel.listen(socket, resolve)
-    })
-    listening = true
-    const toolGate = createToolUseGate({
-      config: { ...readToolUseGateConfig(), enabled: true, fail_open: false },
-      inbound: { messages: [{ role: 'user', content: 'Test placeholder only' }] },
-      classify: async () => ({ action: 'block', score: 1 }),
-    })
-    const result = await runApiInference({
-      toolGate,
-      cfg: { paths: { data: root } },
-      res,
-      protocol: 'anthropic.messages',
-      clientStream: true,
-      deliveryMode: 'verified',
-      convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'Test placeholder only' }] },
-      inbound: {},
-      converters: { writeSSEHeaders: () => { res.headersSent = true } },
-      picked: {
-        ok: true,
-        endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
-        key: { id: 'key', api_key: 'fixture' },
-        upstream_model: 'claude-haiku-4-5',
-      },
-    })
-    return {
-      result,
-      wire,
-      events: wire.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6))),
-    }
-  } finally {
-    if (listening) {
-      kernel.closeAllConnections()
-      await new Promise((resolve) => kernel.close(resolve))
-    }
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-}
-
-const gatedStart = { type: 'message_start', message: { type: 'message', role: 'assistant', content: [], model: 'claude-haiku-4-5' } }
-const gatedToolStart = { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tool_placeholder', name: 'Bash', input: {} } }
-const gatedToolDelta = (partial_json) => ({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } })
-
-unixTest('API Anthropic streaming rejects Bash and discards later frames', async () => {
-  const secretMarker = 'PLACEHOLDER_ARGUMENT_DO_NOT_FORWARD'
-  const { result, wire, events } = await runGatedAnthropicApiFixture([
-    gatedStart,
-    gatedToolStart,
-    gatedToolDelta('{"command":"echo '),
-    gatedToolDelta(`${secretMarker}"}`),
-    { type: 'content_block_stop', index: 0 },
-    { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Safe answer' } },
-    { type: 'content_block_stop', index: 1 },
-    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
-    { type: 'message_stop' },
-  ])
-  assert.equal(result.ok, false)
-  assert.equal(result.status, 403)
-  assert.equal(result.terminalState, 'tool_gate_blocked')
-  assert.equal(result.body.error.code, 'tool_use_blocked')
-  assert.equal(events.at(-1)?.error?.code, 'tool_use_blocked')
-  assert.doesNotMatch(wire, /PLACEHOLDER_ARGUMENT_DO_NOT_FORWARD|input_json_delta|"name":"Bash"|Safe answer|message_stop/)
-})
-
-unixTest('API Anthropic streaming reports unfinished gated tool at upstream EOF without leaking arguments', async () => {
-  const { result, wire, events } = await runGatedAnthropicApiFixture([
-    gatedStart,
-    gatedToolStart,
-    gatedToolDelta('{"command":"echo PLACEHOLDER_UNFINISHED'),
-  ])
-  assert.equal(result.ok, false)
-  assert.equal(result.status, 502)
-  assert.equal(result.terminalState, 'incomplete')
-  assert.equal(result.body.error.code, 'tool_use_gate_incomplete')
-  assert.equal(events.at(-1)?.error?.code, 'tool_use_gate_incomplete')
-  assert.doesNotMatch(wire, /PLACEHOLDER_UNFINISHED|input_json_delta|"name":"Bash"/)
-})
-
-unixTest('API Anthropic streaming forwards explicit upstream error over pending tool gate EOF', async () => {
-  const { result, wire, events } = await runGatedAnthropicApiFixture([
-    gatedStart,
-    gatedToolStart,
-    gatedToolDelta('{"command":"echo PLACEHOLDER_ERROR'),
-    { type: 'error', error: { type: 'api_error', code: 'fixture_upstream_error', status: 503, message: 'fixture failed' } },
-  ])
-  assert.equal(result.ok, false)
-  assert.equal(result.terminalState, 'rejected')
-  assert.equal(result.body.error.code, 'fixture_upstream_error')
-  assert.equal(events.at(-1)?.error?.code, 'fixture_upstream_error')
-  assert.doesNotMatch(wire, /PLACEHOLDER_ERROR|input_json_delta|tool_use_gate_incomplete/)
 })
 
 test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified officialTraffic || passthrough', async () => {
@@ -2670,3 +2612,54 @@ unixTest(
     assert.equal(r403Policy.keys[0].disabled, false)
   },
 )
+
+unixTest('runApiInference preserves cache_creation_input_tokens on Gemini API channels', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-gem-cw-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+          usageMetadata: {
+            promptTokenCount: 400,
+            cachedContentTokenCount: 150,
+            cachedWriteTokens: 85,
+            candidatesTokenCount: 25,
+            totalTokenCount: 510,
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write() {} },
+      protocol: 'google.gemini',
+      clientStream: false,
+      deliveryMode: 'verified',
+      inbound: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      converters: { writeSSEHeaders: () => {} },
+      picked: {
+        ok: true,
+        endpoint: { id: 'ep-gem', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+        key: { id: 'key-gem', api_key: 'fixture' },
+        upstream_model: 'gemini-4-neon',
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.usage?.input_tokens, 250)
+    assert.equal(result.usage?.cache_read_tokens, 150)
+    assert.equal(result.usage?.cache_creation_input_tokens, 85)
+    assert.equal(result.usage?.cache_creation_tokens, 85)
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

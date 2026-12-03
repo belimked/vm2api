@@ -7,6 +7,11 @@
  * and stamps the shared `FailureDecision` contract via `attachFailureDecision`.
  */
 
+import {
+  GEMINI_CONTEXT_OVERFLOW_REASON,
+  LOCAL_WORKER_VALIDATION_CODES,
+  isGeminiContextOverflowMessage,
+} from './direct-client.mjs'
 import { attachFailureDecision } from '../pool/unit-decision.mjs'
 import { shouldContinue } from '../pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../scheduler/scheduler-runtime.mjs'
@@ -127,7 +132,6 @@ const TRANSIENT_SAME_ACCOUNT_CODES = new Set([
   'gemini_native_worker_unavailable',
   'gemini_native_bridge_timeout',
   'gemini_inference_start_failed',
-  'gemini_operation_busy',
 ])
 
 const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|\bproxy\b/i
@@ -181,6 +185,55 @@ export function isLocalBridgeDisconnectFailure(
     return true
   }
   return false
+}
+
+const LOCAL_GEMINI_ERROR_CODES = new Set([
+  'gemini_unsupported_turn',
+  'gemini_subscription_sync_pending',
+  'gemini_operation_busy',
+  'gemini_proxy_error',
+  'gemini_proxy_unavailable',
+  'gemini_host_protocol_error',
+  'gemini_host_unavailable',
+  'gemini_native_worker_unavailable',
+  'gemini_native_bridge_timeout',
+  'gemini_inference_start_failed',
+  'gemini_native_config_invalid',
+  'gemini_proxy_calibration_mismatch',
+  'gemini_session_conflict',
+  'conversation_not_found',
+])
+
+/**
+ * True when a Gemini failure originates from local gateway/worker validation,
+ * licensing, proxy/host transport, or bridge teardown rather than a real Google
+ * upstream rejection. Never trusts arbitrary wire JSON `localError` fields.
+ */
+export function isLocalGeminiFailure(
+  failure,
+  failureCode = failure?.code,
+  attemptUpstreamStatus = failure?.upstreamStatus,
+) {
+  if (!failure || typeof failure !== 'object') return false
+  if (failure.localError === true) return true
+  const code = String(failureCode || '')
+  const workerCode = String(failure.workerCode || '')
+  return (
+    code.startsWith('license_') ||
+    LOCAL_GEMINI_ERROR_CODES.has(code) ||
+    LOCAL_WORKER_VALIDATION_CODES.has(workerCode) ||
+    failure.proxyEdgeForbidden === true ||
+    isLocalBridgeDisconnectFailure(failure, code, attemptUpstreamStatus)
+  )
+}
+
+/**
+ * Context-window overflow of the request itself (CRAGGemini agy "maxMessageTokens must be
+ * positive"): the same history fails on every slot, so it is a request fault, not slot health.
+ */
+export function isGeminiContextOverflowFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false
+  return failure.details?.reason === GEMINI_CONTEXT_OVERFLOW_REASON || isGeminiContextOverflowMessage(failure.message)
 }
 
 export function isAccountWideGeminiQuota(failure) {
@@ -239,6 +292,19 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       retrySameAccount: false,
       circuit: false,
       schedulerErrorClass: 'client4xx',
+    }
+  }
+
+  // 1b. Context-window overflow: request-side, no failover, no circuit, no node penalty
+  if (isGeminiContextOverflowFailure(failure)) {
+    return {
+      scope: 'request',
+      action: 'stop',
+      reason: GEMINI_CONTEXT_OVERFLOW_REASON,
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: false,
+      schedulerErrorClass: 'context_too_long',
     }
   }
 
@@ -307,7 +373,7 @@ function classifyGeminiFailureRaw(failure, { attemptUpstreamStatus = null, now =
       retrySameAccount: failure?.retryable !== false,
       failoverable: false,
       circuit: false,
-      schedulerErrorClass: 'server5xx',
+      schedulerErrorClass: 'request_protocol',
     }
   }
 
@@ -601,6 +667,7 @@ export function shouldTripGeminiCircuit(
   const code = String(failure.code || 'gemini_inference_failed')
   if (
     isLocalToolContractFailure(failure) ||
+    isGeminiContextOverflowFailure(failure) ||
     failure.tripCircuit === false ||
     failure.failoverable === false ||
     failure.workerCode === 'acp_builtin_tool_denied' ||
@@ -618,6 +685,7 @@ export function shouldTripGeminiCircuit(
 export function isTransientSameAccountRetryable(policy, failureCode, attemptUpstreamStatus) {
   if (!policy || !shouldContinue(policy)) return false
   if (policy.scope === 'request') return false
+  if (policy.retrySameAccount === false) return false
   if (policy.retrySameAccount === true) return true
   if (TRANSIENT_SAME_ACCOUNT_CODES.has(failureCode)) return true
   return Number.isInteger(attemptUpstreamStatus) && attemptUpstreamStatus >= 500 && attemptUpstreamStatus <= 599
@@ -659,7 +727,14 @@ export function buildGeminiFailureReport(failure, attemptUpstreamStatus, policy 
       reason: effectivePolicy?.reason || failure?.upstreamReason || '',
     })
   const retryAfterMs = parseFailureRetryAfterMs(failure)
-  const retryAfterSec = retryAfterMs != null ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : null
+  // For transient slot_busy (local worker momentarily at session/concurrency cap), emit a short 2s
+  // retry_after_sec so kin-scheduler steers away briefly instead of applying its 30s-600s node ladder.
+  const retryAfterSec =
+    retryAfterMs != null
+      ? Math.max(1, Math.ceil(retryAfterMs / 1000))
+      : effectivePolicy?.reason === 'slot_busy'
+        ? 2
+        : null
   return {
     http_status: httpStatus,
     error_class: errorClass,

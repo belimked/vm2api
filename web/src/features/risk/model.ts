@@ -74,10 +74,6 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
     label: '等待账号判定',
     hint: '范围含这个平台或指定了账号，等到槽位确定后再判',
   },
-  'key-scope': {
-    label: 'API Key 范围外',
-    hint: '下游 API Key 不在「API Key 范围」里，跳过决策模型（会话与工具审核），正则和蒸馏照常',
-  },
   unknown: {
     label: '未经关卡',
     hint: '鉴权、请求体等错误在关卡前结束，或升级前的旧日志',

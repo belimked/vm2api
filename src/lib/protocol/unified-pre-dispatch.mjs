@@ -420,8 +420,6 @@ export async function runUnifiedPreDispatch({
   sessions = null,
   requestId = '',
   account = null,
-  // cus: Jev API key scope (all/include/exclude) is checked inside the gate.
-  apiKeyId = req?.apiKeyRecord?.id ?? '',
   scopeMatched = false,
   candidateAccounts = null,
   poolJevProfile = null,
@@ -479,7 +477,6 @@ export async function runUnifiedPreDispatch({
     sessions,
     requestId,
     account,
-    apiKeyId,
     scopeMatched,
     candidateAccounts,
     jevProfile: effectiveProfile,

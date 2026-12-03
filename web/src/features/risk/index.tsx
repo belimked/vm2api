@@ -19,7 +19,6 @@ import {
   LogDetailDialog,
 } from '@/features/logs/log-detail/log-detail-dialog'
 import { AccountScopeSettings } from './account-scope'
-import { ApiKeyScopeSettings } from './api-key-scope'
 import { Panel } from './blocks'
 import { DistillSettings } from './distill-settings'
 import { HardRegexSettings } from './hard-regex-settings'
@@ -72,7 +71,6 @@ export function RiskAuditPage() {
   })
   const navigate = useNavigate({ from: '/risk' })
   const [scopeDirty, setScopeDirty] = useState(false)
-  const [keyScopeDirty, setKeyScopeDirty] = useState(false)
   const [ruleDirty, setRuleDirty] = useState(false)
   const [modelDirty, setModelDirty] = useState(false)
   const [routingDirty, setRoutingDirty] = useState(false)
@@ -86,12 +84,7 @@ export function RiskAuditPage() {
 
   useBlocker({
     enableBeforeUnload:
-      scopeDirty ||
-      keyScopeDirty ||
-      ruleDirty ||
-      modelDirty ||
-      routingDirty ||
-      copyDirty,
+      scopeDirty || ruleDirty || modelDirty || routingDirty || copyDirty,
     shouldBlockFn: ({ next }) => {
       const target =
         next.routeId === '/_authenticated/risk' ? riskSearch(next.search) : null
@@ -99,11 +92,7 @@ export function RiskAuditPage() {
       const leavesRule = leavesPage || (target?.rule ?? 'distill') !== rule
       const discardsDraft =
         (leavesPage &&
-          (scopeDirty ||
-            keyScopeDirty ||
-            modelDirty ||
-            routingDirty ||
-            copyDirty)) ||
+          (scopeDirty || modelDirty || routingDirty || copyDirty)) ||
         (leavesRule && ruleDirty)
       if (
         discardsDraft &&
@@ -112,7 +101,6 @@ export function RiskAuditPage() {
         return true
       if (leavesPage) {
         setScopeDirty(false)
-        setKeyScopeDirty(false)
         setModelDirty(false)
         setRoutingDirty(false)
         setCopyDirty(false)
@@ -167,7 +155,6 @@ export function RiskAuditPage() {
 
         <TabsContent value='preflight' className='min-w-0 space-y-4'>
           <AccountScopeSettings onDirtyChange={setScopeDirty} />
-          <ApiKeyScopeSettings onDirtyChange={setKeyScopeDirty} />
           <PreflightSettings
             rule={rule}
             onRule={(next) => go('preflight', next)}

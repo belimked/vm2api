@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { BodyArchiveInfo, RequestLogItem } from '@/types/panel-logs'
-import { Check, Copy, Download } from 'lucide-react'
+import { Check, Copy, Download, Search, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { panelFetch } from '@/lib/api'
 import { fmtBytes } from '@/lib/format'
@@ -9,6 +9,7 @@ import { maskPresentedKey } from '@/lib/log-mute'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { requestLogQueryOptions } from '../queries'
 
 type Section = {
@@ -200,6 +201,7 @@ export function RawDataTab({
   const item = detail.data?.item as RequestLogItem | undefined
   const list = item ? sections(item) : []
   const [active, setActive] = useState<string | null>(null)
+  const [needle, setNeedle] = useState('')
 
   if (!requestId) {
     return (
@@ -237,6 +239,18 @@ export function RawDataTab({
 
   const current = list.find((s) => s.id === active) ?? list[0]
   const text = pretty(current.value)
+  const trimmedNeedle = needle.trim().toLowerCase()
+  const lines = trimmedNeedle ? text.split('\n') : null
+  const matchedLines =
+    lines && trimmedNeedle
+      ? lines.filter((line) => line.toLowerCase().includes(trimmedNeedle))
+      : null
+  const displayedText =
+    matchedLines != null
+      ? matchedLines.length > 0
+        ? matchedLines.join('\n')
+        : '无匹配行'
+      : text
   return (
     <div className='space-y-3'>
       {item?.body_archive ? (
@@ -280,15 +294,41 @@ export function RawDataTab({
         ))}
       </div>
       <div className='overflow-hidden rounded-lg border'>
-        <div className='flex items-center justify-between border-b bg-muted/40 px-3 py-1'>
+        <div className='flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5'>
           <span className='text-xs text-muted-foreground'>
             {current.label}
             {current.note ? ` · ${current.note}` : ''}
+            {matchedLines != null && lines
+              ? ` · 匹配 ${matchedLines.length} / ${lines.length} 行`
+              : ''}
           </span>
-          <CopyButton text={text} />
+          <div className='flex items-center gap-1.5'>
+            <div className='relative w-48'>
+              <Search className='pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-muted-foreground' />
+              <Input
+                type='search'
+                value={needle}
+                onChange={(event) => setNeedle(event.target.value)}
+                placeholder='筛选关键字…'
+                aria-label='筛选原始数据关键字'
+                className='h-7 pr-6 pl-6 text-xs'
+              />
+              {needle ? (
+                <button
+                  type='button'
+                  aria-label='清空筛选'
+                  onClick={() => setNeedle('')}
+                  className='absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground'
+                >
+                  <X className='h-3 w-3' />
+                </button>
+              ) : null}
+            </div>
+            <CopyButton text={text} />
+          </div>
         </div>
-        <pre className='max-h-[55vh] overflow-auto bg-muted/20 p-3 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap'>
-          {text}
+        <pre className='max-h-[55vh] overflow-auto bg-muted/20 p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap'>
+          {displayedText}
         </pre>
       </div>
     </div>

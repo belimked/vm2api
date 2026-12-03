@@ -12,11 +12,15 @@ import {
 } from '../core/errors.mjs'
 import {
   blockedRiskTool,
+  classifyGeminiUpstreamUnsupported,
   classifyUpstream400,
   classifyUpstreamError,
   DEFAULT_BAN_STEPS,
+  GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+  isGeminiUpstreamUnsupportedReason,
   isUpstream400Reason,
   isUpstreamSessionBlockReason,
+  makeGeminiUpstreamUnsupportedClientError,
   matchRefusalSession,
   matchStoredRefusal,
   refusalFingerprint,
@@ -32,19 +36,19 @@ import {
 } from '../core/refusal-guard.mjs'
 import {
   HARD_POLICY_RULES,
-  classifyJevSession,
   POLICY_BLOCK_MESSAGE,
+  classifyJev,
   isPolicyBlockMemory,
   isThinkingLeakHardRule,
   jevDocument,
   jevAccountInScope,
-  jevApiKeyInScope,
+  jevModelDocument,
+  jevPrescreenDocument,
   jevScopeConfigured,
   jevScopeWaits,
   matchHardPolicy,
   policyBlockError,
 } from './jev-intercept.mjs'
-import { isToolGateMemory, TOOL_GATE_MEMORY_PREFIX, toolUseBlockedError } from './tool-use-gate.mjs'
 import { gateVerdict } from './intercept-stats.mjs'
 import { prepareInterceptText } from './jev-prepare.mjs'
 
@@ -364,7 +368,12 @@ function retryAfterFromExpiry(expiresAt, now, fallbackSec = 600) {
 }
 
 function enforcesBan(policy, row) {
-  if (isJevReason(row?.reason) || isUpstream400Reason(row?.reason) || isDistillSessionBanReason(row?.reason)) {
+  if (
+    isJevReason(row?.reason) ||
+    isUpstream400Reason(row?.reason) ||
+    isGeminiUpstreamUnsupportedReason(row?.reason) ||
+    isDistillSessionBanReason(row?.reason)
+  ) {
     if (row?.subject_kind === 'session' && policy?.session_block_enabled === false) return false
     return true
   }
@@ -772,6 +781,103 @@ export function recordUpstream400SessionBlock({
   }
 }
 
+export function recordGeminiUpstreamUnsupportedSessionBlock({
+  inbound,
+  body = inbound,
+  headers,
+  identity,
+  result,
+  logBag = null,
+  requestId = null,
+  policy = null,
+  devices = null,
+  classifier = null,
+  now = Date.now(),
+} = {}) {
+  const verdict = classifyGeminiUpstreamUnsupported(result, {
+    phrases: policy?.risk_audit?.upstream_policy_phrases,
+    classifier,
+  })
+  if (!verdict) return null
+  if (!verdict.blockSession) {
+    if (logBag) logBag.risk_session_block_skipped = verdict.skipReason || verdict.category
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+    return { verdict, ban: null, blocked: false, clientError: null }
+  }
+  if (logBag && verdict.status === 400) {
+    const rawMsg =
+      result?.upstreamError?.message ||
+      result?.body?.error?.message ||
+      result?.body?.message ||
+      (typeof result?.body === 'string' ? result.body : '')
+    logBag.audit_upstream_400 = true
+    if (rawMsg) {
+      logBag.audit_upstream_400_message ||= JSON.parse(redactSecrets(String(rawMsg))).slice(0, 500)
+    }
+  }
+  let ban = null
+  if (policy?.session_block_enabled === false) {
+    mergeLogErrorDetails(logBag, {
+      upstream_400_category: verdict.category,
+      upstream_400_action: 'skipped',
+      gemini_upstream_unsupported_category: verdict.category,
+    })
+  } else {
+    const effectiveIdentity = resolveAuditSessionIdentity({ inbound, body, headers, identity })
+    if (!effectiveIdentity.sessionId) {
+      mergeLogErrorDetails(logBag, {
+        upstream_400_category: verdict.category,
+        upstream_400_action: 'no_session',
+        gemini_upstream_unsupported_category: verdict.category,
+      })
+    } else {
+      try {
+        ban =
+          devices?.blockSession?.(effectiveIdentity, {
+            requestId,
+            reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+            ttlMs: UPSTREAM_400_SESSION_BLOCK_MS,
+            now,
+          }) || null
+        if (ban) maybeInvalidateBanCacheAfterWrite(devices, 'device')
+        if (ban && ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'session_10m',
+            gemini_upstream_unsupported_category: verdict.category,
+            punishment: 'session_10m_400',
+          })
+        } else if (ban && !ban.expires_at) {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            upstream_400_action: 'permanent_kept',
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        } else {
+          mergeLogErrorDetails(logBag, {
+            upstream_400_category: verdict.category,
+            gemini_upstream_unsupported_category: verdict.category,
+          })
+        }
+      } catch {
+        console.warn('[risk-audit] failed to persist gemini upstream unsupported session block')
+      }
+    }
+  }
+  const clientError = makeGeminiUpstreamUnsupportedClientError({
+    requestId,
+    reason: verdict.reason || GEMINI_UPSTREAM_UNSUPPORTED_REASON,
+    category: verdict.category,
+    expiresAt: ban?.expires_at || null,
+    policy,
+  })
+  return { verdict, ban, blocked: true, clientError }
+}
+
 export function observeUpstreamRisk({
   inbound,
   body = inbound,
@@ -968,22 +1074,6 @@ function similarityRatio(value) {
   return n > 1 ? n / 100 : n
 }
 
-export function rememberToolGateBlock({ inbound, requestId, policy, repo, rejection }) {
-  if (!policy?.enabled || !rejection) return
-  try {
-    repo?.remember?.({
-      fingerprint: refusalFingerprint(inbound, inbound),
-      model: inbound?.model || '',
-      requestId,
-      errorMessage: TOOL_GATE_MEMORY_PREFIX + `${rejection.tool}：${rejection.reason}`,
-      preview: refusalPreview(inbound, inbound),
-      signature: null,
-    })
-  } catch {
-    console.warn('[risk-audit] failed to persist tool gate block')
-  }
-}
-
 export function commitProtocolBlock(decision, { repo, devices, sessions, policy, requestId, now = Date.now() } = {}) {
   if (!decision || decision.action !== 'block') return
   if (decision.kind === 'session') {
@@ -1146,7 +1236,6 @@ export async function evaluateProtocolIntercept({
   sessions = null,
   requestId,
   account = null,
-  apiKeyId = '',
   scopeMatched = false,
   candidateAccounts = null,
   jevProfile = 'inherit_global',
@@ -1275,8 +1364,6 @@ export async function evaluateProtocolIntercept({
   if (isAutoModeClassifier) return pass(mandatoryOnly ? 'unchecked' : 'classifier')
   const routeTarget = backend === 'api' ? audit?.downgrade_endpoint : audit?.downgrade_pool
   const routeConfigured = !!(jev?.enabled && (routeTarget || audit?.downgrade_model))
-  // Key scope only turns off the Jev model audit; hard regex and distill still run.
-  const keyOutside = !jevApiKeyInScope(jev, apiKeyId)
   let outside = ''
   if (preDispatch || profile !== 'inherit_global' || enforceHardAndJev) {
     outside = resolvePreDispatchOutside({
@@ -1406,18 +1493,6 @@ export async function evaluateProtocolIntercept({
     })
     // Our own Jev/regex block used to be stored here and then blocked every retry.
     if (match && match.kind !== 'device' && isPolicyBlockMemory(match.row?.error_message)) match = null
-    if (match?.kind === 'similar' && isToolGateMemory(match.row?.error_message)) match = null
-    if (match?.kind === 'exact' && isToolGateMemory(match.row?.error_message)) {
-      const tool = String(match.row.error_message).slice(TOOL_GATE_MEMORY_PREFIX.length).split('：')[0] || ''
-      const error = toolUseBlockedError({ requestId, tool, reason: '此前已被工具审核拦截' })
-      return reject({
-        kind: 'exact', via: 'tool-gate-memory', final_state: 'tool_gate_blocked',
-        error, errorMessage: error.body.error.message,
-        intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: 'tool_gate' }),
-        deviceId: match.deviceId, fingerprint: match.fingerprint,
-        banDevice: false, reason: 'tool_gate_memory',
-      })
-    }
     if (match) {
       const error = refusalGuardError(requestId, match, policy)
       return reject({
@@ -1437,16 +1512,13 @@ export async function evaluateProtocolIntercept({
     }
   }
   if (mandatoryOnly || outside) return pass(outside || 'unchecked')
-  // An explicit per-pool/key `enforce` profile outranks the Jev key-scope list.
-  if (keyOutside && profile !== 'enforce') return pass('key-scope')
 
   if (jev?.enabled) {
-    // Session audit budgets long histories itself and windows a long current
-    // paste, so it reads the full body rather than the oversized tail window.
-    const verdict = await classifyJevSession(inbound, body, { ...jev, policy_request_id: requestId }, fetchImpl, {
-      interceptOpts,
-      now,
-    })
+    const scan = getScanPair()
+    const modelDocument = jev?.prescreen?.enabled
+      ? jevPrescreenDocument(scan.inbound, scan.body, scan.opts)
+      : jevModelDocument(scan.inbound, scan.body, scan.opts)
+    const verdict = await classifyJev(modelDocument, { ...jev, policy_request_id: requestId }, fetchImpl, now)
     if (verdict.action === 'block') {
       const unavailable = verdict.reason === 'unavailable'
       const detail = String(verdict.detail || '')

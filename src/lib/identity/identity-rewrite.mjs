@@ -21,6 +21,7 @@
  */
 import crypto from 'node:crypto'
 import { formatMetadataUserId } from './vm-identity.mjs'
+import { deriveAccountSlotSessionId } from './tool-id-mapping.mjs'
 import { isShortProbeRequest } from '../pool/sticky-router.mjs'
 
 export const IDENTITY_REPLACE = Object.freeze([
@@ -48,6 +49,11 @@ export const CALLER_SESSION_BODY_KEYS = Object.freeze([
   'session_id',
   'thread_id',
   'prompt_cache_key',
+])
+
+export const CLIENT_METADATA_SESSION_KEYS = Object.freeze([
+  ...CALLER_SESSION_BODY_KEYS,
+  ...CALLER_SESSION_HEADER_KEYS.filter((k) => !CALLER_SESSION_BODY_KEYS.includes(k)),
 ])
 
 export const UNOFFICIAL_SESSION_SEED = 'kin-unofficial-session:'
@@ -446,10 +452,20 @@ function rootCallerSession({ inbound, body, headers }) {
     const v = cleanIdentityValue(headerValue(headers, key))
     if (v) return v
   }
-  const src = inbound && typeof inbound === 'object' && Object.keys(inbound).length ? inbound : body
-  for (const key of CALLER_SESSION_BODY_KEYS) {
-    const v = cleanIdentityValue(src?.[key])
-    if (v) return v
+  for (const src of [inbound, body]) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+    for (const key of CALLER_SESSION_BODY_KEYS) {
+      const v = cleanIdentityValue(src[key])
+      if (v) return v
+    }
+  }
+  for (const meta of [inbound?.client_metadata, body?.client_metadata]) {
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) continue
+    for (const key of CLIENT_METADATA_SESSION_KEYS) {
+      if (EPHEMERAL_SESSION_HEADER_KEYS.has(String(key).toLowerCase())) continue
+      const v = cleanIdentityValue(meta[key])
+      if (v) return v
+    }
   }
   const codexWindow = cleanIdentityValue(headerValue(headers, CODEX_WINDOW_HEADER_KEY))
   if (codexWindow) return codexWindow
@@ -540,7 +556,15 @@ function extractExplicitParentSession({ inbound = {}, body = {}, headers = {} } 
  *   for single-turn / anchorless requests. Zero custom prefixes/suffixes or response headers.
  * - Flags ephemeral short probes via isShortProbeRequest.
  */
-export function resolveSchedulerIdentity({ inbound = {}, body = {}, headers = {}, poolId = '', apiKeyId = '' } = {}) {
+export function resolveSchedulerIdentity({
+  inbound = {},
+  body = {},
+  headers = {},
+  poolId = '',
+  apiKeyId = '',
+  wsChainSessionId = '',
+  isResponsesWs = false,
+} = {}) {
   const primaryBody = inbound && typeof inbound === 'object' && Object.keys(inbound).length ? inbound : body
   const { machineId: rawMachineId, machineSource } = extractMachineIdentity({ inbound, body, headers })
   const machineId = rawMachineId || null
@@ -548,12 +572,15 @@ export function resolveSchedulerIdentity({ inbound = {}, body = {}, headers = {}
   const deviceId = baseInbound.deviceId || null
 
   const agentId = claudeCodeAgentId(headers) || null
+  const callerRoot = rootCallerSession({ inbound, body, headers })
+  const wsRoot = cleanIdentityValue(wsChainSessionId)
   const explicitRoot =
-    rootCallerSession({ inbound, body, headers }) ||
+    callerRoot ||
+    wsRoot ||
     cleanIdentityValue(primaryBody?.previous_response_id) ||
     cleanIdentityValue(body?.previous_response_id)
 
-  const isEphemeralProbe = isShortProbeRequest(primaryBody)
+  const isEphemeralProbe = isResponsesWs || Boolean(wsRoot) ? false : isShortProbeRequest(primaryBody)
 
   let sessionId = ''
   let parentSessionId = null
@@ -656,15 +683,26 @@ function resolvePassthroughOutboundSessionId(caller, opts) {
 /**
  * Derives a slot-isolated parent session UUID when a sub-agent hop switches slots,
  * keeping parent/child correlation consistent inside the target slot while severing
- * cross-slot linkage.
+ * cross-slot linkage. Depends only on `(parentSessionId, accountId, vmId, parentEpoch)`
+ * (or `sessionIdSeed` + `parentEpoch`), never child `outboundSessionId`.
  */
 export function derivePurifiedParentSessionId(
   parentSessionId,
-  { accountId = '', vmId = '', outboundSessionId = '' } = {},
+  { accountId = '', vmId = '', parentEpoch = '', sessionIdSeed = '' } = {},
 ) {
   const parent = String(parentSessionId || '').trim()
   if (!parent) return ''
-  const scope = `${String(accountId || '').trim()}|${String(vmId || '').trim()}|${String(outboundSessionId || '').trim()}`
+  const cleanSeed = String(sessionIdSeed || '').trim()
+  if (cleanSeed) {
+    return deriveAccountSlotSessionId({
+      sessionIdSeed: cleanSeed,
+      clientSessionId: parent,
+      vmId,
+      slotEpoch: Number.isInteger(parentEpoch) && parentEpoch >= 0 ? parentEpoch : 0,
+    })
+  }
+  const epochTag = parentEpoch === '' || parentEpoch == null ? '' : String(parentEpoch).trim()
+  const scope = `${String(accountId || '').trim()}|${String(vmId || '').trim()}${epochTag ? `#${epochTag}` : ''}`
   return uuidFromSeed(`${PURIFIED_PARENT_SESSION_SEED}${scope}#${parent}`)
 }
 
@@ -672,11 +710,12 @@ export function derivePurifiedParentSessionId(
  * rebuild (default): same VM + same account reuses the sticky outbound id;
  * otherwise mint from inbound A (or the stable seed) + epoch.
  * passthrough keeps the old official-keeps-A / unofficial-hash behavior unless
- * `slotSwitched` is true, in which case a fresh purified outbound session is
- * always minted so the previous slot's session_id never leaks into the new slot.
+ * `slotSwitched` is true or `sessionIdSeed` is active (always bypassed under `strictPassthrough`).
  */
 export function resolveOutboundSessionId(callerSession, opts = {}) {
   const caller = String(callerSession || '').trim()
+  if (opts.strictPassthrough === true) return resolvePassthroughOutboundSessionId(caller, opts)
+
   const mode = opts.mode || outboundSessionMode(opts.routing)
   const boundSessionId = String(opts.boundSessionId || '').trim()
   const boundVmId = String(opts.boundVmId || '').trim()
@@ -692,7 +731,10 @@ export function resolveOutboundSessionId(callerSession, opts = {}) {
     return boundSessionId
   }
 
-  if (mode === 'passthrough' && !slotSwitched) return resolvePassthroughOutboundSessionId(caller, opts)
+  const cleanSessionIdSeed = String(opts.sessionIdSeed || '').trim()
+  if (mode === 'passthrough' && !slotSwitched && !cleanSessionIdSeed) {
+    return resolvePassthroughOutboundSessionId(caller, opts)
+  }
 
   const discriminator =
     opts.clientDiscriminator != null
@@ -704,6 +746,22 @@ export function resolveOutboundSessionId(callerSession, opts = {}) {
         })
   const firstUserIdentity = String(opts.firstUserIdentity || '')
   const baseIdentity = caller || buildStableSessionSeed(accountId, discriminator, firstUserIdentity)
+
+  if (cleanSessionIdSeed) {
+    const resolvedEpoch =
+      Number.isInteger(opts.slotEpoch) && opts.slotEpoch >= 0
+        ? opts.slotEpoch
+        : Number.isInteger(opts.epoch) && opts.epoch >= 0
+          ? opts.epoch
+          : 0
+    return deriveAccountSlotSessionId({
+      sessionIdSeed: cleanSessionIdSeed,
+      clientSessionId: baseIdentity || crypto.randomUUID(),
+      vmId,
+      slotEpoch: resolvedEpoch,
+    })
+  }
+
   if (slotSwitched && mode === 'passthrough') {
     const purifiedSeed = `${accountId}|${vmId}|${baseIdentity || crypto.randomUUID()}`
     return rebuildOutboundSession({ identity: purifiedSeed, epoch: opts.epoch ?? 'pending' })
@@ -748,6 +806,11 @@ export function applyCrsIdentityReplace(body, identity, inbound = {}, reqHeaders
       boundVmId: opts.boundVmId,
       vmId: opts.vmId || identity?.vmId || '',
       epoch: opts.epoch,
+      slotEpoch: opts.slotEpoch,
+      slotSwitched: opts.slotSwitched === true,
+      sessionPurified: opts.sessionPurified === true,
+      strictPassthrough: opts.strictPassthrough === true,
+      sessionIdSeed: opts.sessionIdSeed,
       clientDiscriminator: opts.clientDiscriminator,
       clientIp: opts.clientIp,
       userAgent: opts.userAgent || headerValue(reqHeaders, 'user-agent'),

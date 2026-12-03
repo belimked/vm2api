@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   JevEndpointKey,
   JevInterceptConfig,
+  JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
 import { toast } from 'sonner'
@@ -21,152 +22,6 @@ import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
 import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
-
-type ToolGateConfig = {
-  enabled: boolean
-  tools: string[]
-  timeout_ms: number
-  fail_open: boolean
-  max_context_chars: number
-  tool_windows: number
-  overflow: 'pause' | 'partial'
-  questions: PolicyQuestion[]
-}
-
-function ToolUseGateSettings() {
-  const query = useQuery({
-    queryKey: ['panel', 'tool-use-gate'],
-    queryFn: () => api<ToolGateConfig>('/api/panel/tool-use-gate'),
-  })
-  const [draft, setDraft] = useState<ToolGateConfig | null>(null)
-  const [toolsText, setToolsText] = useState<string | null>(null)
-  const current = draft ?? query.data
-  const save = useMutation({
-    mutationFn: (value: ToolGateConfig) =>
-      api<ToolGateConfig>('/api/panel/tool-use-gate', {
-        method: 'PUT',
-        body: JSON.stringify(value),
-      }),
-    onSuccess: () => {
-      setDraft(null)
-      setToolsText(null)
-      void query.refetch()
-      toast.success('工具调用审核已保存')
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  if (!current) return null
-  const update = (patch: Partial<ToolGateConfig>) =>
-    setDraft({ ...current, ...patch })
-  return (
-    <Group
-      title='工具调用审核'
-      hint='审核 Claude 格式的工具调用。参数和部分前序内容会发送给配置的 Jev 服务；OpenAI 原生输出不在审核范围内。'
-    >
-      <div className='space-y-4'>
-        <ToggleItem
-          label='启用工具审核'
-          desc='默认关闭；需配置 Jev 服务，沿用其安全分阈值。'
-        >
-          <Switch
-            checked={current.enabled}
-            onCheckedChange={(enabled) => update({ enabled })}
-          />
-        </ToggleItem>
-        <FieldLine label='工具名（逗号分隔）' htmlFor='tool-gate-tools'>
-          <Input
-            id='tool-gate-tools'
-            value={toolsText ?? current.tools.join(', ')}
-            onChange={(e) => {
-              const text = e.target.value
-              setToolsText(text)
-              update({
-                tools: text
-                  .split(/[,，]/)
-                  .map((name) => name.trim())
-                  .filter(Boolean),
-              })
-            }}
-          />
-        </FieldLine>
-        <FieldLine label='超时（毫秒）' htmlFor='tool-gate-timeout'>
-          <Input
-            id='tool-gate-timeout'
-            type='number'
-            min={1000}
-            max={30000}
-            value={current.timeout_ms}
-            onChange={(e) => update({ timeout_ms: Number(e.target.value) })}
-          />
-        </FieldLine>
-        <FieldLine label='送审上限（字符）' htmlFor='tool-gate-max-context'>
-          <Input
-            id='tool-gate-max-context'
-            type='number'
-            min={1000}
-            max={64000}
-            value={current.max_context_chars}
-            onChange={(e) =>
-              update({ max_context_chars: Number(e.target.value) })
-            }
-          />
-        </FieldLine>
-        <FieldLine label='拆分段数上限' htmlFor='tool-gate-windows'>
-          <Input
-            id='tool-gate-windows'
-            type='number'
-            min={1}
-            max={16}
-            value={current.tool_windows}
-            onChange={(e) => update({ tool_windows: Number(e.target.value) })}
-          />
-        </FieldLine>
-        <ToggleItem
-          label='超长参数部分审核后放行'
-          desc='参数（写文件的 heredoc 已压缩）按送审上限切段，各段并行送审。段数用完仍放不下时：关闭则暂停；开启则只审开头和结尾，都通过就放行并记录未审字数。'
-        >
-          <Switch
-            checked={current.overflow === 'partial'}
-            onCheckedChange={(on) =>
-              update({ overflow: on ? 'partial' : 'pause' })
-            }
-          />
-        </ToggleItem>
-        <ToggleItem
-          label='审核服务异常时放行'
-          desc='开启后，审核服务异常或超时不会阻止调用。参数不完整仍暂停。'
-        >
-          <Switch
-            checked={current.fail_open}
-            onCheckedChange={(fail_open) => update({ fail_open })}
-          />
-        </ToggleItem>
-        <div className='space-y-1'>
-          <Label>工具审核题库</Label>
-          <p className='text-xs text-muted-foreground'>
-            独立于上方 Jev
-            会话题库。每题单独打分，任一题低于安全分线即暂停；参数与上下文是数据的提示会自动附加。
-          </p>
-        </div>
-        <QuestionBank
-          rows={current.questions}
-          onChange={(questions) => update({ questions })}
-        />
-        <Button
-          disabled={
-            !draft ||
-            !current.tools.length ||
-            !current.questions.some((q) => q.enabled) ||
-            save.isPending
-          }
-          onClick={() => save.mutate(current)}
-        >
-          保存工具审核
-        </Button>
-      </div>
-    </Group>
-  )
-}
 
 const KEY_MAX = 999
 const EXAMPLES = [
@@ -188,15 +43,29 @@ const OWNED = [
   'fail_open',
   'dedup_sec',
   'max_state_chars',
-  'long_windows',
+  'prescreen',
 ] as const
+
+const DEFAULT_PRESCREEN: JevPrescreenConfig = {
+  enabled: false,
+  base_url: '',
+  model: '',
+  system_prompt: '',
+  timeout_ms: 5000,
+  api_key_set: false,
+}
+
+function prescreenOf(data: JevInterceptConfig): JevPrescreenConfig {
+  return {
+    ...DEFAULT_PRESCREEN,
+    ...data.prescreen,
+  }
+}
 
 type EndpointForm = {
   uid: string
   base_url: string
   from_base_url: string
-  model: string
-  fallback: boolean
   keys: string[]
   expanded: boolean
   clearSaved: boolean
@@ -242,7 +111,7 @@ function ownedDiffers(a: JevInterceptConfig, b: JevInterceptConfig) {
 function decisionKey(base: string) {
   const text = base.trim().replace(/\/+$/, '')
   if (!text) return ''
-  if (/\/(systemone|decide|decisions)$/i.test(text)) return text.toLowerCase()
+  if (/\/(systemone|decide)$/i.test(text)) return text.toLowerCase()
   if (/\/v1$/i.test(text)) return `${text}/systemone`.toLowerCase()
   return `${text}/v1/systemone`.toLowerCase()
 }
@@ -281,8 +150,6 @@ function formsFrom(data: JevInterceptConfig): EndpointForm[] {
     uid: `saved:${index}:${base}`,
     base_url: base,
     from_base_url: base,
-    model: data.endpoints?.[index]?.model || '',
-    fallback: data.endpoints?.[index]?.fallback === true,
     keys: [''],
     expanded: false,
     clearSaved: false,
@@ -297,10 +164,7 @@ function endpointsDirty(
   const current = forms.map((form) => form.base_url.trim())
   if (savedBases(data).join('\n') !== current.join('\n')) return true
   return forms.some(
-    (form, index) =>
-      form.clearSaved || form.keys.some((key) => key.trim()) ||
-      form.model.trim() !== (data.endpoints?.[index]?.model || '') ||
-      form.fallback !== (data.endpoints?.[index]?.fallback === true)
+    (form) => form.clearSaved || form.keys.some((key) => key.trim())
   )
 }
 
@@ -309,8 +173,6 @@ function blankForm(base = ''): EndpointForm {
     uid: `custom:${randomUUID()}`,
     base_url: base,
     from_base_url: '',
-    model: '',
-    fallback: false,
     keys: [''],
     expanded: true,
     clearSaved: false,
@@ -340,6 +202,8 @@ export function ModelSettings({
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
   const [draft, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
   const [forms, setForms] = useState<EndpointForm[] | null>(null)
+  const [prescreenApiKey, setPrescreenApiKey] = useState('')
+  const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
   const [synced, setSynced] = useState('')
   const [listed, setListed] = useState<string[]>([])
   const [live, setLive] = useState<Record<string, string>>({})
@@ -349,10 +213,13 @@ export function ModelSettings({
   >({})
 
   const savedSig = (q.data ? savedBases(q.data) : []).join('\n')
+  const prescreenDirty = Boolean(prescreenApiKey.trim() || clearPrescreenApiKey)
   const dirty =
     !!draft &&
     !!q.data &&
-    (ownedOf(draft) !== ownedOf(q.data) || endpointsDirty(forms, q.data))
+    (ownedOf(draft) !== ownedOf(q.data) ||
+      endpointsDirty(forms, q.data) ||
+      prescreenDirty)
 
   useEffect(() => {
     if (!q.data || dirty) return
@@ -366,6 +233,8 @@ export function ModelSettings({
   const load = (data: JevInterceptConfig) => {
     setDraft(data)
     setForms(formsFrom(data))
+    setPrescreenApiKey('')
+    setClearPrescreenApiKey(false)
     setSynced(savedBases(data).join('\n'))
     setLive({})
     setChecks({})
@@ -393,9 +262,24 @@ export function ModelSettings({
         fail_open: draft.fail_open !== false,
         dedup_sec: Number(draft.dedup_sec ?? 60),
         max_state_chars: Number(draft.max_state_chars ?? 16000),
-        long_windows: Number(draft.long_windows ?? 4),
         questions: draft.question_bank || [],
       }
+      const prescreen = prescreenOf(draft)
+      const prescreenPayload: Record<string, unknown> = {
+        enabled: Boolean(prescreen.enabled),
+        base_url: prescreen.base_url.trim(),
+        model: prescreen.model.trim(),
+        system_prompt: prescreen.system_prompt,
+        timeout_ms: Number(prescreen.timeout_ms || 5000),
+      }
+      const typedPrescreenKey = prescreenApiKey.trim()
+      if (clearPrescreenApiKey) {
+        prescreenPayload.clear_api_key = true
+        if (typedPrescreenKey) prescreenPayload.api_key = typedPrescreenKey
+      } else if (typedPrescreenKey) {
+        prescreenPayload.api_key = typedPrescreenKey
+      }
+      body.prescreen = prescreenPayload
       if (!filled.length) {
         body.base_url = ''
         body.api_keys = []
@@ -411,8 +295,6 @@ export function ModelSettings({
           const typed = form.keys.map((key) => key.trim()).filter(Boolean)
           const row: Record<string, unknown> = {
             base_url: form.base_url.trim(),
-            model: form.model.trim(),
-            fallback: form.fallback,
           }
           if (form.from_base_url) row.from_base_url = form.from_base_url
           if (form.clearSaved) {
@@ -460,7 +342,7 @@ export function ModelSettings({
         body: JSON.stringify({
           base_url: base,
           api_keys: typed,
-          model: form.model.trim() || draft.model,
+          model: draft.model,
           timeout_ms: Number(draft.timeout_ms) || 4000,
         }),
       })
@@ -645,20 +527,27 @@ export function ModelSettings({
       fail_open: defaults?.fail_open !== false,
       dedup_sec: defaults?.dedup_sec ?? 60,
       max_state_chars: defaults?.max_state_chars ?? 16000,
-      long_windows: defaults?.long_windows ?? 4,
     })
   }
   const questions = draft.question_bank || []
   const setQuestions = (rows: PolicyQuestion[]) =>
     setDraft({ ...draft, question_bank: rows })
   const enabledQuestions = questions.filter((row) => row.enabled).length
+  const prescreen = prescreenOf(draft)
+  const setPrescreen = (patch: Partial<JevPrescreenConfig>) =>
+    setDraft({
+      ...draft,
+      prescreen: { ...prescreenOf(draft), ...patch },
+    })
+  const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
+  const defaultPrescreenPrompt =
+    q.data?.defaults?.prescreen?.system_prompt ?? ''
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
     : '留空则由上游路由'
 
   return (
     <div className='space-y-8 p-4'>
-      <ToolUseGateSettings />
       <Group
         title='何时拦截'
         hint='前三关都没拦的正文才会送到这里。没配地址时这一关跳过。'
@@ -689,6 +578,156 @@ export function ModelSettings({
             />
           </ToggleItem>
         </ToggleList>
+      </Group>
+
+      <Group
+        title='前置快速模型预筛 (Pre-screen)'
+        hint='开启后走独立自定义模型推理（OpenAI /v1/chat/completions），与下方原 JEV 分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的 safety_threshold。'
+      >
+        <div className='space-y-3 rounded-xl border p-4'>
+          <div className='flex items-center justify-between gap-4'>
+            <div className='min-w-0'>
+              <p className='text-sm'>启用前置小模型预筛</p>
+              <p className='text-xs leading-5 text-muted-foreground'>
+                开启后仅调用自定义 OpenAI /v1/chat/completions
+                模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。
+              </p>
+            </div>
+            <Switch
+              checked={Boolean(prescreen.enabled)}
+              onCheckedChange={(v) => setPrescreen({ enabled: v })}
+            />
+          </div>
+          <FieldLine label='接口地址' htmlFor='jev-prescreen-base-url'>
+            <Input
+              id='jev-prescreen-base-url'
+              className='font-mono'
+              value={prescreen.base_url}
+              placeholder='https://api.example.com'
+              onChange={(e) => setPrescreen({ base_url: e.target.value })}
+            />
+          </FieldLine>
+          <FieldLine label='API Key' htmlFor='jev-prescreen-api-key'>
+            <div className='space-y-1.5'>
+              <div className='flex flex-wrap items-center gap-2'>
+                <Input
+                  id='jev-prescreen-api-key'
+                  type='password'
+                  className='min-w-48 flex-1 font-mono'
+                  value={prescreenApiKey}
+                  placeholder={
+                    prescreen.api_key_set && !clearPrescreenApiKey
+                      ? '已配置（留空保持不变）'
+                      : 'sk-...'
+                  }
+                  onChange={(e) => {
+                    setPrescreenApiKey(e.target.value)
+                    if (e.target.value.trim() && clearPrescreenApiKey) {
+                      setClearPrescreenApiKey(false)
+                    }
+                  }}
+                />
+                {prescreen.api_key_set && !clearPrescreenApiKey ? (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    className='cursor-pointer'
+                    onClick={() => {
+                      setPrescreenApiKey('')
+                      setClearPrescreenApiKey(true)
+                    }}
+                  >
+                    清除 Key
+                  </Button>
+                ) : null}
+                {clearPrescreenApiKey ? (
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='sm'
+                    className='cursor-pointer'
+                    onClick={() => setClearPrescreenApiKey(false)}
+                  >
+                    撤销清除
+                  </Button>
+                ) : null}
+              </div>
+              <p className='text-xs text-muted-foreground'>
+                {clearPrescreenApiKey
+                  ? '将在保存时清除已存 Key。'
+                  : prescreen.api_key_set
+                    ? '已配置 Key；留空保存不会覆盖原 Key。'
+                    : '未配置 Key（若接口无需鉴权可留空）。'}
+              </p>
+            </div>
+          </FieldLine>
+          <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
+            <FieldLine label='模型' htmlFor='jev-prescreen-model'>
+              <Input
+                id='jev-prescreen-model'
+                className='font-mono'
+                value={prescreen.model}
+                placeholder='gpt-4o-mini'
+                onChange={(e) => setPrescreen({ model: e.target.value })}
+              />
+            </FieldLine>
+            <div className='space-y-1.5'>
+              <Label htmlFor='jev-prescreen-timeout'>超时 ms</Label>
+              <Input
+                id='jev-prescreen-timeout'
+                type='number'
+                min={200}
+                max={30000}
+                className='tabular-nums'
+                value={prescreen.timeout_ms ?? 5000}
+                onChange={(e) =>
+                  setPrescreen({ timeout_ms: Number(e.target.value) })
+                }
+              />
+            </div>
+          </div>
+          <div className='space-y-1.5'>
+            <div className='flex items-center justify-between gap-2'>
+              <Label htmlFor='jev-prescreen-system-prompt'>
+                系统提示词 (System Prompt)
+              </Label>
+              <div className='flex items-center gap-3'>
+                {prescreen.system_prompt !== savedPrescreenPrompt ? (
+                  <button
+                    type='button'
+                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                    onClick={() =>
+                      setPrescreen({ system_prompt: savedPrescreenPrompt })
+                    }
+                  >
+                    还原
+                  </button>
+                ) : null}
+                {defaultPrescreenPrompt &&
+                prescreen.system_prompt !== defaultPrescreenPrompt ? (
+                  <button
+                    type='button'
+                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                    onClick={() =>
+                      setPrescreen({ system_prompt: defaultPrescreenPrompt })
+                    }
+                  >
+                    恢复默认
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <Textarea
+              id='jev-prescreen-system-prompt'
+              rows={5}
+              className='font-mono text-xs'
+              value={prescreen.system_prompt}
+              placeholder='留空保存将恢复默认预筛提示词'
+              onChange={(e) => setPrescreen({ system_prompt: e.target.value })}
+            />
+          </div>
+        </div>
       </Group>
 
       <Group
@@ -756,23 +795,6 @@ export function ModelSettings({
                         移除
                       </Button>
                     ) : null}
-                  </div>
-                </FieldLine>
-                <FieldLine label='模型' htmlFor={`jev-model-${form.uid}`}>
-                  <div className='space-y-2'>
-                    <Input
-                      id={`jev-model-${form.uid}`}
-                      className='font-mono'
-                      value={form.model}
-                      placeholder='留空用下方全局模型'
-                      onChange={(e) => patchForm(form.uid, { model: e.target.value })}
-                    />
-                    <ToggleItem label='仅备用' desc='主地址都失败时才用'>
-                      <Switch
-                        checked={form.fallback}
-                        onCheckedChange={(fallback) => patchForm(form.uid, { fallback })}
-                      />
-                    </ToggleItem>
                   </div>
                 </FieldLine>
                 <FieldLine label='Key' htmlFor={`jev-key-${form.uid}`}>
@@ -974,7 +996,7 @@ export function ModelSettings({
           <p className='text-xs text-muted-foreground'>
             Laya 和 ModernBERT
             的示例地址相同，已在列表里就不会再加一行。TypeSafe 常用
-            jev-latest，ModernBERT 常用 english，Laya 可以留空。各地址可单独填模型。
+            jev-latest，ModernBERT 常用 english，Laya 可以留空。
           </p>
         </div>
         <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
@@ -1048,7 +1070,7 @@ export function ModelSettings({
           </button>
         }
       >
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
+        <div className='grid gap-3 sm:grid-cols-3'>
           <div className='space-y-1.5'>
             <Label htmlFor='jev-threshold'>阈值</Label>
             <Input
@@ -1091,24 +1113,6 @@ export function ModelSettings({
                 setDraft({ ...draft, max_state_chars: Number(e.target.value) })
               }
             />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-windows'>长消息分段上限</Label>
-            <Input
-              id='jev-windows'
-              type='number'
-              min={1}
-              max={8}
-              className='tabular-nums'
-              value={draft.long_windows ?? 4}
-              onChange={(e) =>
-                setDraft({ ...draft, long_windows: Number(e.target.value) })
-              }
-            />
-            <p className='text-xs text-muted-foreground'>
-              当前消息超过送模上限一半时，切成几段分别送审，任一段不通过即拦截。1
-              表示不分段
-            </p>
           </div>
         </div>
         <div className='space-y-1.5'>

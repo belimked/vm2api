@@ -238,6 +238,7 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
           email: '',
           reseedNonce: nextReseedNonce,
           fallbackSeed: `${prev.id}:${nextReseedNonce}`,
+          enable3Os: prev?.machine_profile_mode === '3os' || prev?.machine_profile_opt_in === true || undefined,
           timezoneHint: timezone || undefined,
           locale: locale || undefined,
         })
@@ -310,6 +311,10 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     ...(prev.node_id ? { node_id: prev.node_id } : {}),
     ...(prev.owner_user_id ? { owner_user_id: prev.owner_user_id } : {}),
     ...(prev.origin ? { origin: prev.origin } : {}),
+    ...(keep && prev.subscription_expires_at ? { subscription_expires_at: prev.subscription_expires_at } : {}),
+    ...(keep && prev.subscription_expires_at && prev.subscription_expires_account
+      ? { subscription_expires_account: prev.subscription_expires_account }
+      : {}),
   }
   // Keep mode carries the operator switch and any 不可调度 over; a fresh slot has no ticket.
   if (keep && prev?.claude?.has_access) Object.assign(next, pickScheduleFields(prev))
