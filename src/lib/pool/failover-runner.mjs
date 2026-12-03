@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { MAX_ACCOUNTS_PER_REQUEST, maxAccountsPerRequest } from '../core/config.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
@@ -148,7 +149,7 @@ function isKernelCapabilityRejection(result) {
 const DEFAULTS = {
   max_account_switches: 3,
   max_total_attempts: 12,
-  max_accounts_per_request: 0,
+  max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST,
   total_retry_deadline_ms: 120000,
   poison_request_threshold: 2,
   poison_request_window_ms: 30 * 60_000,
@@ -298,7 +299,6 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
   'session_queue_timeout',
   'session_node_busy',
   'fable_requires_max',
-  'daily_session_limit',
   'daily_session_gate_unavailable',
   'daily_session_gate_hydrating',
   'pool_rate_limited',
@@ -306,9 +306,10 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
 
 function isTerminalSwitchApiError(err) {
   if (!(err instanceof SchedulerApiError)) return false
-  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   const code = String(err.code || '').trim()
   const reason = String(err.explain?.reason || '').trim()
+  if (code === 'daily_session_limit' || reason === 'daily_session_limit') return false
+  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   return TERMINAL_SWITCH_ERROR_CODES.has(code) || TERMINAL_SWITCH_ERROR_CODES.has(reason)
 }
 
@@ -353,7 +354,7 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
     }
   }
   if (formatted.status === 429) {
-    return {
+    const rateLimited = {
       ok: false,
       status: 429,
       retryAfterSec: retryAfterSec ?? 1,
@@ -364,6 +365,10 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
       ...explainField,
       ...extras,
     }
+    if (err?.code === 'daily_session_limit' && lastResult) {
+      return preferLastResult(lastResult, lastPolicy, rateLimited, extras)
+    }
+    return rateLimited
   }
   const fallback = {
     ok: false,
@@ -1036,7 +1041,7 @@ export class FailoverRunner {
       startedAt,
     })
     const deadline = budget.deadline
-    const accountCap = Number(this.config.max_accounts_per_request)
+    const accountCap = maxAccountsPerRequest(this.config)
     const bare429Accounts = new Set()
     // A seatless side-call may spill onto a node the main conversation never
     // pinned; a credential death there must not evict the main session's live
@@ -1299,8 +1304,14 @@ export class FailoverRunner {
         }
       }
 
-      // Pinned VM or freshly refreshed OAuth credential stays on the current lease directly.
-      if (canSameUnit && (pinVmId || policy?.reason === 'oauth_refresh_required')) {
+      // Keep retryable work on this lease when switching is pinned or its budget is spent.
+      if (
+        canSameUnit &&
+        (pinVmId ||
+          policy?.reason === 'oauth_refresh_required' ||
+          budget.executions.size >= accountCap ||
+          budget.unitSwitches >= maxUnitSwitches)
+      ) {
         budget.noteSameUnit(selected.accountId)
         try {
           await sleepWithSignal(this.config.same_account_retry_delay_ms, signal)
@@ -1311,8 +1322,14 @@ export class FailoverRunner {
         return { done: false }
       }
 
-      // Past total/switch caps only untried units stay reachable (via excludedNodeKeys).
-      const canSwitch = !committedNow && !pinVmId && Date.now() < deadline
+      // Stop before acquiring another lease: an untried account cannot bypass the cap.
+      const accountCapReached = budget.executions.size >= accountCap
+      const canSwitch =
+        !committedNow &&
+        !pinVmId &&
+        !accountCapReached &&
+        budget.unitSwitches < maxUnitSwitches &&
+        Date.now() < deadline
       if (!canSwitch) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
@@ -1322,7 +1339,13 @@ export class FailoverRunner {
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
         })
-        return { done: true, result: preferLastResult(lastResult, lastPolicy, null, attribution()) }
+        return {
+          done: true,
+          result: preferLastResult(lastResult, lastPolicy, null, {
+            ...attribution(),
+            ...(accountCapReached ? { account_cap: accountCap } : {}),
+          }),
+        }
       }
 
       const currentNodeKey = selected.nodeKey || formatNodeKey('claude_vm', selected.vmId)

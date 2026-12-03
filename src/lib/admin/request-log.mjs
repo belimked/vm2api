@@ -416,7 +416,8 @@ function costColumnsForLog(usage, model, extra = {}) {
     for (const key of PRICED_COLUMN_KEYS) out[key] = extra[key] ?? null
     return out
   }
-  const priced = costColumnsFromUsage(usage, model, imageForLog(extra))
+  const via = extra.via || extra.hop_meta?.via || null
+  const priced = costColumnsFromUsage(usage, model, imageForLog(extra), undefined, { via })
   return {
     input_cost: priced.input_cost ?? null,
     output_cost: priced.output_cost ?? null,
@@ -1417,6 +1418,20 @@ export class RequestLogStore {
       ctx.archive_bodies && extra.inbound_body != null ? bodyArchiveReasons(extra, ctx.response) : []
 
     summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
+
+    const concurrency = getCacheRuntime()?.concurrency || null
+    if (typeof concurrency?.recordRpmObservation === 'function') {
+      const m = String(summary.model || summary.requested_model || '').toLowerCase()
+      const v = String(summary.vm_id || '').toLowerCase()
+      const p = String(summary.protocol || '').toLowerCase()
+      const provider =
+        v.startsWith('gemini:') || m.startsWith('gemini') || p.includes('gemini')
+          ? 'google'
+          : m.startsWith('gpt') || m.startsWith('codex') || /^o[134]/.test(m) || p === 'openai' || p === 'codex'
+            ? 'openai'
+            : 'anthropic'
+      Promise.resolve(concurrency.recordRpmObservation('platform', provider, 60)).catch(() => {})
+    }
 
     if (this._lifecycleTracker && typeof this._lifecycleTracker.recordRequest === 'function' && summary.vm_id) {
       try {
