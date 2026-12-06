@@ -515,12 +515,54 @@ test('a subagent handback tool isolates only its progress summary while keeping 
     assert.equal(progress.inboundIdentity.sessionId, progress.summarySession)
     assert.equal(progress.skipSessionSeat, false)
     assert.equal(progress.countUsage, true)
-    assert.equal(h.calls[0].attemptMeta.officialTraffic, false)
+    // cus: SubagentHandback is an official CC tool since upstream 88af903f9
+    assert.equal(h.calls[0].attemptMeta.officialTraffic, true)
     assert.equal((await invoke('continue', false)).summarySession, null)
     const unrelatedTool = { name: 'AnotherCustomTool', input_schema: { type: 'object' } }
     assert.equal((await invoke('other-tool', true, {}, [unrelatedTool])).summarySession, null)
-    assert.equal((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession, null)
+    // Official traffic no longer needs the agent-id fallback to get a summary session.
+    assert.ok((await invoke('no-agent', true, { 'x-claude-code-agent-id': '' })).summarySession)
     assert.equal((await invoke('bad-session', true, { 'x-claude-code-session-id': 'mismatch' })).summarySession, null)
+  } finally {
+    h.close()
+  }
+})
+
+test('strict client gate accepts handback and resumed instructions, with invalid requests rejected before dispatch', async () => {
+  const h = harness({ compatibility: { claude_code_only: true } })
+  try {
+    const handback = agentBody()
+    handback.tools.push({ name: 'SubagentHandback', input_schema: { type: 'object' } })
+    assert.equal((await h.invoke('handback', handback)).statusCode, 200)
+    assert.equal(h.requests.at(-1).summarySession, null)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const fixture = JSON.parse(fs.readFileSync(new URL('../fixtures/official-cc-compatibility.json', import.meta.url)))
+    const tc = fixture.localCommands.find((item) => item.name === 'resume_after_three_reminders')
+    const resumed = agentBody()
+    const fp3 = computeFingerprintFromTextUtf16(tc.fingerprintText, '2.1.330')
+    resumed.system = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.330.${fp3}; cc_entrypoint=cli;` },
+      { type: 'text', text: resumed.system },
+    ]
+    resumed.messages = structuredClone(tc.messages)
+    const cliHeaders = { 'user-agent': 'claude-cli/2.1.330 (external, cli)' }
+    assert.equal((await h.invoke('resumed', resumed, cliHeaders)).statusCode, 200)
+    assert.equal(h.calls.at(-1).attemptMeta.officialTraffic, true)
+
+    const missingCore = agentBody()
+    missingCore.tools = [
+      { name: 'Write', input_schema: { type: 'object', properties: { content: { type: 'string' } } } },
+      { name: 'SubagentHandback', input_schema: { type: 'object' } },
+    ]
+    assert.equal((await h.invoke('missing-core', missingCore)).statusCode, 403)
+    const badFp3 = structuredClone(resumed)
+    badFp3.messages = [{ role: 'user', content: 'A different synthetic instruction.' }]
+    assert.equal((await h.invoke('bad-fp3', badFp3, cliHeaders)).statusCode, 403)
+    assert.deepEqual(
+      h.calls.map((call) => call.id),
+      ['handback', 'resumed'],
+    )
   } finally {
     h.close()
   }
