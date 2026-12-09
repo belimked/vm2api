@@ -164,6 +164,8 @@ const OFFICIAL_CHILD_ONLY_PREFIXES = Object.freeze([
 const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
   "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
   "You are Claude Code, Anthropic's official CLI for Claude.",
+  // Headless / Agent SDK mode (`claude -p`): same CLI, different wording (already in KNOWN_OFFICIAL_SYSTEM_SET).
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
 ])
 
 const OFFICIAL_TITLE_PREFIXES = Object.freeze([

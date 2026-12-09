@@ -12,6 +12,7 @@
 - 本次合并前在 cus/v1.5.089 上新增：日志页以槽位 ID（如 `max-au02`）显示 VM，短代号放悬停提示（Gemini 仍显示 `g-NN`）。
 - compose 默认镜像 tag 改为 `cus-v1.5.160`，`sync-upstream.sh` 的分支名同步更新。
 - 挑入上游 2.0 的 `a3995b3c7`（#3213）：官方 CC 核心工具里 `PowerShell` 可代替 `Bash`。Windows 上的 Claude Code 不带 Bash，开启 claude_code_only 时会被判 `missing_standard_tools`。
+- 修复：Claude Code 无头模式（`claude -p` / Agent SDK）发出的 WebSearch 旁路请求，身份句是“…official CLI for Claude, running within the Claude Agent SDK.”，不在旁路白名单里，开启 claude_code_only 时被判 `missing_standard_tools`。已加入白名单（上游 main 同样缺）。
 
 ## 1.5.089+cus — 2026-12-04（定制分支 cus/v1.5.089）
 

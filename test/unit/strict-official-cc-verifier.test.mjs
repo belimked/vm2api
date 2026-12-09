@@ -1231,6 +1231,24 @@ test('standard 3-core-tool rule: blocks <3 core tools, allows extra tools, prese
   })
   assert.equal(webSearchRes.tier, 'official_auxiliary')
   assert.equal(webSearchRes.official, true)
+
+  // Headless / Agent SDK mode (`claude -p`) words the CLI identity differently; captured from a real 2.1.258 request.
+  const sdkIdentity = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+  const sdkSearchText = 'Perform a web search for the query: 小红书 DeepSeek 2026'
+  const sdkSearchRes = verifyOfficialClaudeCode(makeDirectHeaders(), {
+    model: 'claude-haiku-4-5',
+    system: [
+      { type: 'text', text: billingLine('2.1.321', sdkSearchText, 'cli') },
+      { type: 'text', text: sdkIdentity },
+      { type: 'text', text: 'You run a web search for another Claude model, which is waiting on the result.' },
+    ],
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8 }],
+    tool_choice: { type: 'auto' },
+    metadata: { user_id: VALID_USER_ID },
+    messages: [{ role: 'user', content: [{ type: 'text', text: sdkSearchText }] }],
+  })
+  assert.equal(sdkSearchRes.tier, 'official_auxiliary')
+  assert.equal(sdkSearchRes.official, true)
 })
 
 test('3-core-tool rule: each core tool is required on its own, and every proxied tier enforces it', () => {
