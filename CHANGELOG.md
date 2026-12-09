@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.160+cus — 2026-12-09（定制分支 cus/v1.5.160）
+
+- 由 cus/v1.5.089 合并上游 v1.5.160（350 个提交，1.5.090–1.5.160；v1.5.160 是上游最后一个支持 SQLite 的版本，2.0 起只支持 PG18）。冲突 13 个：
+  - 身份校验（`official-cc-verifier.mjs` 及测试、`agent-summary-routing` 测试、protofront `official_cc.go`）：cus 在 1.5.089 上挑入的 `88af903f9`（SubagentHandback 白名单、本地命令后的 fp3）上游已含，取上游；protofront 随上游删除。
+  - `slot-capacity.mjs` 及测试：上游修了同一个 KVM 不受 pids 限制的问题，取上游。
+  - `request-log.mjs` / `handle-protocol.mjs`：cus 的 `archive_bodies`（全量请求体归档）与上游新增的 `capture_evidence`（问题请求证据）并存；归档清理也挂到上游新的异步清理路径上。
+  - `vm-registry.mjs` `setScheduleOff`：上游的自动关机取消记录 + cus 的开调度解除 geo-guard 暂停。
+  - `schedulable-switch.tsx`：上游二态开关 + cus 出口巡检暂停显示为关。
+  - 日志页 `summary-tab.tsx` / `log-display.test.ts`：cus 的槽位 ID 显示与上游的客户端会话字段并存。
+- 本次合并前在 cus/v1.5.089 上新增：日志页以槽位 ID（如 `max-au02`）显示 VM，短代号放悬停提示（Gemini 仍显示 `g-NN`）。
+- compose 默认镜像 tag 改为 `cus-v1.5.160`，`sync-upstream.sh` 的分支名同步更新。
+- 挑入上游 2.0 的 `a3995b3c7`（#3213）：官方 CC 核心工具里 `PowerShell` 可代替 `Bash`。Windows 上的 Claude Code 不带 Bash，开启 claude_code_only 时会被判 `missing_standard_tools`。
+
 ## 1.5.089+cus — 2026-12-04（定制分支 cus/v1.5.089）
 
 - 由 cus/v1.5.060 合并上游 v1.5.089（174 个提交，1.5.061–1.5.089）。冲突 5 个：
@@ -49,6 +62,7 @@
   - Dockerfile 的 kin-worker 源码构建和国内镜像源（另加上游的 `postgresql-client`）。
 - 测试：Node 单测 559 个文件，与纯上游 v1.5.014 本机逐文件对照，失败清单一致（60 个，原因是本机没有 `kin-scheduler` 二进制、payload、`::1` 等）。`panel-public-boot` 在并发跑时偶发失败，单独跑能过。Go `worker` / `api-kernel` / `redact` / `protofront` 全过。前端没有在本机构建，由镜像构建负责。
 - compose 默认镜像 tag 改为 `cus-v1.5.014`，`sync-upstream.sh` 的分支名同步更新。
+
 ## 1.5.160 — 2026-12-06 · 强化 Gemini 按账号派生 conversation_id 与跨账号切号全量净化（#3114）
 
 这一版只含 1 个 Gemini 会话隔离与切号净化修复合并（#3114，`8b4af8e86`）。
