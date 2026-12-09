@@ -15,14 +15,16 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import {
+  chainItemLabel,
   chainItemName,
   chainItemStatus,
   effectiveMultiplier,
+  finalProviderLabel,
   finalProviderName,
   isInFlightLog,
   isSuccessStatus,
   livePhaseLabel,
-  liveProviderName,
+  liveProviderLabel,
   multiplierBadgeClass,
   providerDotClass,
   resolveLiveMeta,
@@ -80,10 +82,12 @@ function attemptMeta(item: ProviderChainItem): string[] {
 /** 单次请求：表格仅展示短编号（带平台色点），邮箱/展示名/ID 放悬停 tooltip。 */
 function SingleAttempt({
   name,
+  label,
   row,
   item,
 }: {
   name: string
+  label: string
   row: UsageLogRow
   item: ProviderChainItem | undefined
 }) {
@@ -103,7 +107,7 @@ function SingleAttempt({
               className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
             />
           ) : null}
-          <span className='min-w-0 truncate font-mono text-xs'>{name}</span>
+          <span className='min-w-0 truncate font-mono text-xs'>{label}</span>
           {sticky ? (
             <Link2 className='h-3 w-3 shrink-0 text-violet-500' />
           ) : null}
@@ -112,8 +116,14 @@ function SingleAttempt({
       <TooltipContent side='bottom' align='start' className='max-w-[320px]'>
         <div className='space-y-1.5'>
           <div className='flex items-center gap-1.5 text-xs font-medium'>
-            <span className='font-mono'>{name}</span>
-            {displayName && displayName !== name && displayName !== email ? (
+            <span className='font-mono'>{label}</span>
+            {name && name !== label ? (
+              <span className='font-mono opacity-75'>· 槽位 {name}</span>
+            ) : null}
+            {displayName &&
+            displayName !== name &&
+            displayName !== label &&
+            displayName !== email ? (
               <span className='opacity-75'>· {displayName}</span>
             ) : null}
           </div>
@@ -129,7 +139,7 @@ function SingleAttempt({
                 {email}
               </span>
             ) : null}
-            {rawVmId && rawVmId !== name ? (
+            {rawVmId && rawVmId !== name && rawVmId !== label ? (
               <span className='col-span-2 font-mono text-[10px] break-all opacity-75'>
                 ID {rawVmId}
               </span>
@@ -178,9 +188,10 @@ export function ProviderChainPopover({
 }) {
   const chain = row.providerChain ?? []
   const name = finalProviderName(row)
+  const label = finalProviderLabel(row)
   const dot = providerDotClass(name)
   if (chain.length <= 1) {
-    return <SingleAttempt name={name} row={row} item={chain[0]} />
+    return <SingleAttempt name={name} label={label} row={row} item={chain[0]} />
   }
 
   return (
@@ -190,7 +201,7 @@ export function ProviderChainPopover({
           type='button'
           variant='ghost'
           className='h-auto w-full min-w-0 p-0 font-normal hover:bg-transparent'
-          aria-label={`${name} - ${chain.length}次`}
+          aria-label={`${label} - ${chain.length}次`}
         >
           <span className='flex w-full min-w-0 items-center gap-1'>
             {dot ? (
@@ -199,7 +210,9 @@ export function ProviderChainPopover({
                 className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
               />
             ) : null}
-            <span className='min-w-0 truncate font-mono text-xs'>{name}</span>
+            <span className='min-w-0 truncate font-mono text-xs' title={name}>
+              {label}
+            </span>
             <Badge variant='secondary' className='shrink-0 px-1 text-[10px]'>
               {chain.length}次
             </Badge>
@@ -259,12 +272,17 @@ export function ProviderChainPopover({
                     <span
                       className='truncate font-mono text-xs font-medium'
                       title={
-                        [item.vmEmail || item.providerName, item.vmId]
+                        [
+                          chainItemName(item) !== chainItemLabel(item)
+                            ? `槽位 ${chainItemName(item)}`
+                            : null,
+                          item.vmEmail || item.providerName,
+                        ]
                           .filter(Boolean)
                           .join(' · ') || undefined
                       }
                     >
-                      {chainItemName(item)}
+                      {chainItemLabel(item)}
                     </span>
                     {item.upstreamStatus ? (
                       <UpstreamStatusBadge code={item.upstreamStatus} />
@@ -317,7 +335,7 @@ export function ProviderCell({
   if (isInFlightLog(row)) {
     const live = resolveLiveMeta(row)
     const chain = row.providerChain ?? []
-    const activeName = liveProviderName(row)
+    const activeName = liveProviderLabel(row)
     const attempts =
       live.attemptCount ?? (chain.length > 0 ? chain.length : null)
     return (

@@ -39,6 +39,7 @@ import {
   cacheCostSplit,
   cacheWriteSplit,
   effectiveMultiplier,
+  finalProviderLabel,
   finalProviderName,
   hasFastMode,
   isCommittedFailure,
@@ -348,8 +349,13 @@ export function SummaryTab({
   const success = !committedFailure && isSuccessStatus(row.statusCode)
   const slotCode =
     row.vmCode || row.vmId || row.vmName || row.providerChain?.length
-      ? finalProviderName(row)
+      ? finalProviderLabel(row)
       : null
+  const slotShortCode = slotCode ? finalProviderName(row) : null
+  const slotTitle =
+    slotShortCode && slotShortCode !== slotCode
+      ? `槽位 ${slotShortCode}`
+      : undefined
   const slotEmail = row.vmEmail || row.providerName || null
   const canLinkVm = Boolean(
     row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
@@ -479,12 +485,16 @@ export function SummaryTab({
                     <Link
                       to='/vm/$id'
                       params={{ id: row.vmId }}
+                      title={slotTitle}
                       className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground hover:border-primary/50 hover:text-primary'
                     >
                       {slotCode}
                     </Link>
                   ) : (
-                    <span className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground'>
+                    <span
+                      className='rounded border border-border/70 bg-background/80 px-1.5 py-px font-mono font-medium text-foreground'
+                      title={slotTitle}
+                    >
                       {slotCode}
                     </span>
                   )}

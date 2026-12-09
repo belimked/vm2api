@@ -12,7 +12,11 @@ import {
 } from 'lucide-react'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
-import { providerDotClass, slotCodeFromLog } from './log-display'
+import {
+  providerDotClass,
+  slotCodeFromLog,
+  vmLabelFromLog,
+} from './log-display'
 import { activeSessionsQueryOptions } from './queries'
 
 /** 会话时长：首末次请求完成的间隔（hub 的 `Xm Ys` 口径）。 */
@@ -59,6 +63,14 @@ function SessionListItem({
         })
       : null
   const dot = providerDotClass(slotCode)
+  const vmLabel = slotCode
+    ? vmLabelFromLog({
+        vmCode: session.vmCode,
+        vmId: session.vmId,
+        vmName: session.vmName,
+        providerName: session.providerName,
+      })
+    : null
   return (
     <button
       type='button'
@@ -108,9 +120,8 @@ function SessionListItem({
               className='inline-flex shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-muted-foreground tabular-nums'
               title={
                 [
-                  slotCode,
+                  slotCode !== vmLabel ? `槽位 ${slotCode}` : null,
                   session.vmEmail || session.providerName,
-                  session.vmId,
                 ]
                   .filter(Boolean)
                   .join(' · ') || undefined
@@ -122,7 +133,7 @@ function SessionListItem({
                   className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
                 />
               ) : null}
-              {slotCode}
+              {vmLabel}
             </span>
           ) : null}
         </div>

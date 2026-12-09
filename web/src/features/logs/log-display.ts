@@ -695,6 +695,43 @@ export function finalProviderName(row: UsageLogRow): string {
   return slotCodeFromLog(row)
 }
 
+/**
+ * 日志里给人看的槽位名（cus）：优先槽位 ID（如 `max-au02`），没有 ID 时回落短编号。
+ * 短编号（`vm-a-02`）仍用于平台色点、筛选和悬停提示。Gemini 账号池的 ID 是
+ * `gemini:gemini-<hash>`，不如 `g-01` 好认，仍显示短编号。
+ */
+export function vmLabelFromLog(input: {
+  vmCode?: string | null
+  vmId?: string | null
+  vmName?: string | null
+  providerName?: string | null
+}): string {
+  const id = String(input.vmId || '').trim()
+  if (!id || /^gemini:/i.test(id)) return slotCodeFromLog(input)
+  return id
+}
+
+/** 单次尝试的展示名（槽位 ID 优先）。 */
+export function chainItemLabel(item: ProviderChainItem): string {
+  return vmLabelFromLog(item)
+}
+
+/** 行级展示名（槽位 ID 优先），与 finalProviderName 选同一次尝试。 */
+export function finalProviderLabel(row: UsageLogRow): string {
+  const last = finalChainItem(row.providerChain ?? [])
+  const id = last ? last.vmId || (last.vmCode ? null : row.vmId) : row.vmId
+  if (!id || /^gemini:/i.test(id)) return finalProviderName(row)
+  return vmLabelFromLog({ vmId: id })
+}
+
+/** 在飞请求当前尝试的展示名（槽位 ID 优先）。 */
+export function liveProviderLabel(row: UsageLogRow): string {
+  const live = resolveLiveMeta(row)
+  const id = live.vmId || (!live.vmCode ? row.vmId : null)
+  if (!id || /^gemini:/i.test(id)) return liveProviderName(row)
+  return vmLabelFromLog({ vmId: id })
+}
+
 /** 首次尝试的实测队列等待。历史总调度时间不能当作排队。 */
 export function queueWaitMs(
   chain: readonly ProviderChainItem[]

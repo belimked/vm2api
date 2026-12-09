@@ -22,6 +22,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import {
+  chainItemLabel,
   chainItemName,
   chainItemStatus,
   isCommittedFailure,
@@ -65,16 +66,17 @@ function formatErrorDetails(
 function AttemptDetails({ item }: { item: ProviderChainItem }) {
   const detailsText = formatErrorDetails(item.errorDetails)
   const slotCode = chainItemName(item)
+  const vmLabel = chainItemLabel(item)
   const accountLabel = item.vmEmail || item.providerName || null
   const rawIds = [
-    item.vmId && item.vmId !== slotCode ? `槽位 ID: ${item.vmId}` : null,
+    slotCode !== vmLabel ? `槽位编号: ${slotCode}` : null,
     item.accountId && item.accountId !== accountLabel
       ? `账号 ID: ${item.accountId}`
       : null,
   ].filter((x): x is string => Boolean(x))
   return (
     <div className='space-y-2 text-xs'>
-      <Field label='槽位' value={slotCode} />
+      <Field label='槽位' value={vmLabel} />
       <Field label='账号' value={accountLabel} />
       <Field label='模型' value={item.model} />
       <Field
@@ -151,7 +153,7 @@ function AttemptDetails({ item }: { item: ProviderChainItem }) {
 }
 
 function attemptTitle(item: ProviderChainItem, index: number): string {
-  const code = chainItemName(item)
+  const code = chainItemLabel(item)
   if (index > 0) return `重试 #${item.attemptNumber} · ${code}`
   return `尝试: ${code}`
 }
@@ -185,7 +187,7 @@ function formatTimeline(row: UsageLogRow): string {
       const parts = [
         `#${item.attemptNumber}`,
         offset,
-        chainItemName(item),
+        chainItemLabel(item),
         item.providerName ? `(${item.providerName})` : '',
         item.selectionReason ? `reason=${item.selectionReason}` : '',
         item.upstreamStatus != null ? `status=${item.upstreamStatus}` : '',

@@ -5,11 +5,13 @@ import {
   queueWaitMs,
   cacheCostSplit,
   cacheWriteSplit,
+  chainItemLabel,
   chainItemName,
   chainItemStatus,
   contextTokens,
   dedupeUsageLogs,
   finalChainItem,
+  finalProviderLabel,
   finalProviderName,
   formatShortDistance,
   isGeminiTierEquivalentModel,
@@ -17,6 +19,7 @@ import {
   latencySegments,
   livePhaseBadgeClass,
   livePhaseLabel,
+  liveProviderLabel,
   liveProviderName,
   logRowKey,
   providerDotClass,
@@ -25,6 +28,7 @@ import {
   segmentWidth,
   selectionReasonLabel,
   slotCodeFromLog,
+  vmLabelFromLog,
   statusBadgeClass,
   statusBadgeTooltip,
   stopReasonLabel,
@@ -609,6 +613,61 @@ describe('in-flight log helpers and stable row key', () => {
         },
       } as unknown as UsageLogRow)
     ).toBe('g-02')
+  })
+
+  it('labels virtual machines by slot id and keeps the short code as fallback', () => {
+    expect(vmLabelFromLog({ vmCode: 'vm-a-02', vmId: 'max-au02' })).toBe(
+      'max-au02'
+    )
+    expect(vmLabelFromLog({ vmId: 'gemini:gemini-abc123', vmCode: 'g-01' })).toBe(
+      'g-01'
+    )
+    expect(vmLabelFromLog({ vmCode: 'vm-a-02', vmId: null })).toBe('vm-a-02')
+    expect(vmLabelFromLog({ providerName: 'a@b.com' })).toBe('a@b.com')
+
+    const first = attempt({ attemptNumber: 1, vmCode: 'vm-a-01', vmId: 'pro02' })
+    const last = attempt({
+      attemptNumber: 2,
+      vmCode: 'vm-a-02',
+      vmId: 'max-au02',
+      downstreamCommitted: true,
+    })
+    expect(chainItemLabel(first)).toBe('pro02')
+    expect(
+      finalProviderLabel({
+        vmCode: 'vm-a-01',
+        vmId: 'pro02',
+        providerChain: [first, last],
+      } as unknown as UsageLogRow)
+    ).toBe('max-au02')
+    // Final attempt only knows its code: do not borrow the row id of another VM.
+    expect(
+      finalProviderLabel({
+        vmCode: 'vm-a-01',
+        vmId: 'pro02',
+        providerChain: [
+          attempt({ attemptNumber: 1, vmCode: 'vm-a-02', vmId: null }),
+        ],
+      } as unknown as UsageLogRow)
+    ).toBe('vm-a-02')
+    expect(
+      finalProviderLabel({
+        vmCode: 'vm-a-02',
+        vmId: 'max-au02',
+        providerChain: [],
+      } as unknown as UsageLogRow)
+    ).toBe('max-au02')
+    expect(
+      liveProviderLabel({
+        createdAt: '2026-11-28T00:00:00Z',
+        attemptCount: 1,
+        ttftMs: null,
+        vmId: 'pro02',
+        vmCode: 'vm-a-01',
+        accountId: null,
+        _live: { phase: 'streaming', vm_code: 'vm-a-02', vm_id: 'max-au02' },
+      } as unknown as UsageLogRow)
+    ).toBe('max-au02')
   })
 
   it('provides non-2xx error badge tooltips, zh-CN labels, and full-text q filter roundtrip', () => {

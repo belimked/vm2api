@@ -292,7 +292,8 @@ describe('in-flight log row rendering and stable key transitions', () => {
     expect(html).toContain('data-live-elapsed="true"')
     expect(html).toContain('animate-spin')
     expect(html).toContain('输出中')
-    expect(html).toContain('slot-live-02')
+    // 在飞节点显示槽位 ID（cus），而不是 active_provider 短名
+    expect(html).toContain('vm-live-2')
     expect(html).toContain('第2次')
     expect(html).toContain('TTFT 480ms')
     expect(mockState.capturedItemKeys).toEqual(['req:req_live_42'])
