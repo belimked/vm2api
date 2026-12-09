@@ -26,6 +26,7 @@ import {
   chainItemName,
   chainItemStatus,
   isCommittedFailure,
+  isStickySelectionReason,
   isSuccessStatus,
   selectionReasonLabel,
   terminalStateLabel,
@@ -168,7 +169,7 @@ function attemptSubtitle(item: ProviderChainItem): string | null {
 }
 
 function attemptIcon(item: ProviderChainItem, index: number) {
-  if (index === 0 && item.selectionReason === 'sticky') return Link2
+  if (index === 0 && isStickySelectionReason(item.selectionReason)) return Link2
   if (index > 0) return RefreshCw
   const status = chainItemStatus(item)
   if (status === 'success') return CheckCircle
@@ -348,7 +349,7 @@ export function LogicTraceTab({
 }) {
   const chain = row.providerChain
   const base = Date.parse(chain[0]?.startedAt ?? '')
-  const sticky = chain[0]?.selectionReason === 'sticky'
+  const sticky = isStickySelectionReason(chain[0]?.selectionReason)
   const vmCount = new Set(chain.map((item) => item.vmId).filter(Boolean)).size
 
   return (

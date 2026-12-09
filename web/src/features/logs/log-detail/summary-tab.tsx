@@ -38,6 +38,7 @@ import {
   actualCacheRate,
   cacheCostSplit,
   cacheWriteSplit,
+  clientSessionLabel,
   effectiveMultiplier,
   finalProviderLabel,
   finalProviderName,
@@ -170,6 +171,7 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
 
 function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const details = row.errorDetails || {}
+  const clientSession = clientSessionLabel(row)
   const jevScores = extractJevScores(details)
   const riskVia = [
     'jev',
@@ -313,7 +315,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
             </div>
           </div>
         ) : null}
-        {row.inboundDeviceId || row.clientSessionId ? (
+        {row.inboundDeviceId || clientSession ? (
           <div className='grid gap-1.5 border-t border-[var(--hairline)] pt-2.5 text-[11px] text-[var(--text-tertiary)] sm:grid-cols-2'>
             <div className='min-w-0 break-all'>
               入站设备：
@@ -324,7 +326,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
             <div className='min-w-0 break-all'>
               入站会话：
               <code className='font-mono text-foreground'>
-                {row.clientSessionId || '未提供'}
+                {clientSession || '未提供'}
               </code>
             </div>
           </div>
@@ -356,6 +358,7 @@ export function SummaryTab({
     slotShortCode && slotShortCode !== slotCode
       ? `槽位 ${slotShortCode}`
       : undefined
+  const clientSession = clientSessionLabel(row)
   const slotEmail = row.vmEmail || row.providerName || null
   const canLinkVm = Boolean(
     row.vmId && !String(row.vmId).toLowerCase().startsWith('gemini:')
@@ -610,7 +613,7 @@ export function SummaryTab({
       ) : null}
 
       {row.sessionId ||
-      row.clientSessionId ||
+      clientSession ||
       row.inboundDeviceId ||
       row.reasoningEffort ||
       row.requestId ? (
@@ -643,6 +646,15 @@ export function SummaryTab({
                 >
                   {row.clientSessionId}
                 </Link>
+              </div>
+            ) : !row.clientSessionId && clientSession ? (
+              <div className='flex items-center gap-2 p-4'>
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  客户端 Session
+                </span>
+                <span className='min-w-0 truncate font-mono text-xs text-muted-foreground'>
+                  {clientSession}
+                </span>
               </div>
             ) : null}
             {row.inboundDeviceId ? (

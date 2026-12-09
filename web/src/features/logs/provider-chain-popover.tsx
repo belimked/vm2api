@@ -22,6 +22,7 @@ import {
   finalProviderLabel,
   finalProviderName,
   isInFlightLog,
+  isStickySelectionReason,
   isSuccessStatus,
   livePhaseLabel,
   liveProviderLabel,
@@ -91,7 +92,7 @@ function SingleAttempt({
   row: UsageLogRow
   item: ProviderChainItem | undefined
 }) {
-  const sticky = item?.selectionReason === 'sticky'
+  const sticky = isStickySelectionReason(item?.selectionReason)
   const dot = providerDotClass(name)
   const email =
     item?.vmEmail || row.vmEmail || item?.providerName || row.providerName
