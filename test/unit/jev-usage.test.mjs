@@ -124,6 +124,22 @@ test('unknown endpoints and malformed tokens do not fabricate prices', () => {
   assert.equal(normalizeJevUsage(value({ official_typesafe: false })).estimated_cost_nano_usd, null)
   assert.equal(normalizeJevUsage(value({ usage: { input_tokens: -1, output_tokens: '5' } })).input_tokens, null)
 })
+
+test('Command Code Jev model ids are kept and priced at the public list estimate', () => {
+  for (const model of ['typesafe/jev-1.14.0', 'commandcode/jev-1.14.0', 'commandcode/jev']) {
+    const row = normalizeJevUsage(value({ official_typesafe: false, model, response_model: undefined }))
+    assert.equal(row.model, model)
+    assert.equal(row.pricing_basis, 'commandcode-public-2026-11-27-estimate')
+    assert.equal(row.input_nano_usd_per_token, 42)
+  }
+  const other = normalizeJevUsage(value({ official_typesafe: false, model: 'vendor/jev-1.14.0' }))
+  assert.equal(other.model, 'jev-1.14.0')
+  assert.equal(other.estimated_cost_nano_usd, null)
+  assert.equal(other.pricing_basis, 'unknown')
+  const bare = normalizeJevUsage(value({ official_typesafe: false, model: 'typesafe/jev-1.14.0' }))
+  assert.equal(bare.model, 'jev-1.14.0')
+  assert.equal(bare.estimated_cost_nano_usd, 1000 * 42)
+})
 test('telemetry storage errors are visible but cannot change classification flow', (t) => {
   const before = jevUsageStorageErrors()
   t.after(() => installJevUsageRecorder(null))
