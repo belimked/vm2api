@@ -171,6 +171,8 @@ const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
 const OFFICIAL_TITLE_PREFIXES = Object.freeze([
   'You write short session titles',
   'You are naming a coding session so the user can pick it out of a long list of sessions.',
+  // CLI 2.1.258 background-agent progress label side-call (subagent billing, 0 tools)
+  'You write a 3-5 word progress label for a background agent',
 ])
 
 export const CLAUDE_CODE_SECURITY_MONITOR_PREFIX = 'You are a security monitor for autonomous AI coding agents.'
