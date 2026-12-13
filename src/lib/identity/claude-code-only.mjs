@@ -55,6 +55,34 @@ export function isClaudeCodeFamilyRequest(
   }).official
 }
 
+/**
+ * What the log row records when claude_code_only refuses a request. `error_details` keeps only
+ * allowlisted tokens, so: `source` is the gate step or verifier tier, `reason` the verifier's
+ * fail reasons (`missing_standard_tools` on a tool-less side call points at a reworded CLI prompt;
+ * debug mode archives the body).
+ */
+export function claudeCodeOnlyRejectionDetails(
+  headers = {},
+  body = {},
+  { routing = {}, countTokens = false, rawBodyBytes = null, reason = 'not_official' } = {},
+) {
+  if (reason !== 'not_official') return { source: reason }
+  try {
+    const verdict = verifyOfficialClaudeCode(headers, body, {
+      detectProxiedOfficialCc: detectProxiedOfficialCcFromRouting(routing),
+      countTokens,
+      rawBodyBytes,
+    })
+    const failed = (verdict.failReasons || [])
+      .join('/')
+      .replace(/[^A-Za-z0-9_.:/-]/g, '_')
+      .slice(0, 128)
+    return { source: verdict.tier, ...(failed ? { reason: failed } : {}) }
+  } catch {
+    return { source: reason }
+  }
+}
+
 export function claudeCodeOnlyError() {
   return makeError({
     type: ErrorType.PERMISSION,

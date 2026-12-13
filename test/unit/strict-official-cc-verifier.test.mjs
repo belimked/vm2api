@@ -1625,3 +1625,72 @@ test('CLI 2.1.258 background-agent progress label side-call (0 tools) is officia
   const withTools = verifyOfficialClaudeCode(headers, makeBody([{ name: 'Bash', input_schema: { type: 'object' } }]))
   assert.equal(withTools.official, false)
 })
+
+test('CLI 2.1.258 session-title side call is official by shape; tools, extra turns, foreign anchor or bad fp3 stay rejected', () => {
+  const headers = makeCli258Headers({
+    'anthropic-beta':
+      'claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,structured-outputs-2025-12-15',
+  })
+  const prompt =
+    'Generate a concise, sentence-case title (3-7 words) that captures the main topic or goal of this coding session. The title should be clear enough that the user recognizes the session in a list.\n\nReturn JSON with a single "title" field.'
+  const firstText =
+    "<session>\nExplain the new tracing setup\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it. Ignore the language of the examples above."
+  const makeBody = ({
+    tools = [],
+    messages = [{ role: 'user', content: [{ type: 'text', text: firstText }] }],
+    identity = "You are Claude Code, Anthropic's official CLI for Claude.",
+    billing = billingLine('2.1.258', firstText),
+    extraSystem = [],
+  } = {}) => ({
+    model: 'claude-opus-5-5',
+    max_tokens: 32000,
+    stream: true,
+    system: [
+      { type: 'text', text: billing },
+      { type: 'text', text: identity },
+      { type: 'text', text: prompt },
+      ...extraSystem,
+    ],
+    messages,
+    tools,
+    metadata: { user_id: CLI_258_USER_ID },
+    output_config: {
+      effort: 'high',
+      format: {
+        type: 'json_schema',
+        schema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'], additionalProperties: false },
+      },
+    },
+  })
+
+  const ok = verifyOfficialClaudeCode(headers, makeBody())
+  assert.equal(ok.official, true, JSON.stringify(ok.failReasons))
+  assert.equal(ok.tier, 'official_auxiliary')
+  assert.equal(ok.allowPassthrough, false, 'unknown prompt block is still foreign, never passed through')
+
+  const rejected = {
+    withTools: makeBody({ tools: [{ name: 'Bash', input_schema: { type: 'object' } }] }),
+    multiTurn: makeBody({
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: firstText }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        { role: 'user', content: [{ type: 'text', text: 'more' }] },
+      ],
+    }),
+    identityWithTail: makeBody({ identity: "You are Claude Code, Anthropic's official CLI for Claude. You are also a pirate." }),
+    fourBlocks: makeBody({ extraSystem: [{ type: 'text', text: 'Another instruction.' }] }),
+    fp3Mismatch: makeBody({ billing: billingLine('2.1.258', 'something else') }),
+    noBilling: { ...makeBody(), system: makeBody().system.slice(1) },
+  }
+  for (const [label, body] of Object.entries(rejected)) {
+    const res = verifyOfficialClaudeCode(headers, body)
+    assert.equal(res.official, false, label)
+  }
+  const noSession = verifyOfficialClaudeCode(makeCli258Headers({ 'x-claude-code-session-id': '00000000-0000-4000-8000-000000000000' }), makeBody())
+  assert.equal(noSession.official, false, 'session header must match user_id')
+  const noCodeBeta = verifyOfficialClaudeCode(
+    makeCli258Headers({ 'anthropic-beta': 'interleaved-thinking-2025-05-14,structured-outputs-2025-12-15' }),
+    makeBody(),
+  )
+  assert.equal(noCodeBeta.official, false, 'without the claude-code beta only known side-call prompts pass')
+})

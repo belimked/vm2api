@@ -1166,6 +1166,28 @@ function isChildSubagentWithReadTool(billing, blocks, anchorIdx, tools) {
   })
 }
 
+/**
+ * Zero-tool, single-turn CLI side call (session title, progress label, and whatever the next build
+ * adds), recognised by shape so a reworded prompt does not get the CLI rejected. The caller has
+ * already checked the full header set (with the claude-code beta), strict user_id and session
+ * match. Here: a valid billing line for the UA's build with a verified fp3, then exactly
+ * [billing, bare identity sentence, one prompt], no tools, one user text turn. A tool-less single
+ * turn can do less than Tier 1, whose core tools are only declarations. The prompt block still
+ * counts as foreign (`hasForeignSystem`): no passthrough, same relocation rules as third-party
+ * system text.
+ */
+function isCliStructuralSideCall(body, billing, blocks) {
+  if (!billing.present || !billing.valid || !billing.fp3Verified) return false
+  if (blocks.length !== 3) return false
+  if (!SIDE_QUERY_IDENTITY_PREFIXES.includes(String(blocks[1] || '').trim())) return false
+  if (!String(blocks[2] || '').trim() || textMatchesCloneSignature(blocks[2])) return false
+  const tools = body?.tools == null ? [] : body.tools
+  if (!Array.isArray(tools) || tools.length !== 0) return false
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  if (messages.length !== 1 || messages[0]?.role !== 'user') return false
+  return typeof singleTurnText(messages[0].content) === 'string'
+}
+
 function isSideQueryBody(body, billing, blocks) {
   if (!billing.present || !billing.valid) return false
   const second = String(blocks[1] || '')
@@ -1325,6 +1347,12 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2d: Auto-mode security monitor classifier
     if (isSecurityMonitor && hasTranscriptOrClassifyTool(safeBody)) {
+      return makeResult('official_auxiliary')
+    }
+
+    // Tier 2d': zero-tool single-turn side call, by shape rather than prompt wording. Needs the
+    // claude-code beta like Tier 1; a request without it still has to match a known prompt (Tier 2e).
+    if (headerCheck.hasCodeBeta && isCliStructuralSideCall(safeBody, billing, blocks)) {
       return makeResult('official_auxiliary')
     }
 

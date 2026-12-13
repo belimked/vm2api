@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { isClaudeCodeFamilyRequest } from '../../src/lib/identity/claude-code-only.mjs'
+import { claudeCodeOnlyRejectionDetails, isClaudeCodeFamilyRequest } from '../../src/lib/identity/claude-code-only.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
@@ -975,4 +975,12 @@ test('routing patch validates and preserves independent T3 Code and OpenClaw swi
     JSON.stringify(validatePersonaRoutingPatch({ compatibility: { blocked_clients: { t3_code: 'yes' } } })),
     /blocked_clients.t3_code/,
   )
+})
+
+test('claudeCodeOnlyRejectionDetails records gate step or verifier tier/reasons as log-safe tokens', () => {
+  assert.deepEqual(claudeCodeOnlyRejectionDetails({}, {}, { reason: 'health_shape' }), { source: 'health_shape' })
+  const details = claudeCodeOnlyRejectionDetails({ 'user-agent': 'curl/8.0' }, { model: 'claude-opus-5-5', messages: [] })
+  assert.equal(typeof details.source, 'string')
+  assert.match(details.source, /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/)
+  if (details.reason) assert.match(details.reason, /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/)
 })

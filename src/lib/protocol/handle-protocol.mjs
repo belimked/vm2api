@@ -237,6 +237,7 @@ import {
 } from '../identity/system-prompt-spec.mjs'
 import {
   claudeCodeOnlyError,
+  claudeCodeOnlyRejectionDetails,
   claudeCodeOnlyFromRouting,
   isClaudeCodeFamilyRequest,
   isClaudeDesktopConnectionProbe,
@@ -1878,21 +1879,31 @@ export function createHandleProtocol(deps) {
     if (await applyProtocolIntercept({ ...gateArgs, body: inbound, channel: earlyGateChannel, mandatoryOnly: true })) {
       return
     }
-    if (
+    const claudeCodeOnlyReject =
       claudeCodeOnlyFromRouting(routingNow) &&
       !panelDiagnostics &&
-      detectInboundPlatform(inbound?.model).platform === 'anthropic' &&
-      (protocol !== 'anthropic.messages' ||
-        isHealthShape(req.headers, inbound, getHealthMonitor()?.getConfig?.() || DEFAULT_HEALTH_PROBE, protocol, {
-          officialTraffic,
-        }) ||
-        !isClaudeCodeFamilyRequest(req.headers, inbound, { routing: routingNow, rawBodyBytes }))
-    ) {
+      detectInboundPlatform(inbound?.model).platform === 'anthropic'
+        ? protocol !== 'anthropic.messages'
+          ? 'protocol'
+          : isHealthShape(req.headers, inbound, getHealthMonitor()?.getConfig?.() || DEFAULT_HEALTH_PROBE, protocol, {
+                officialTraffic,
+              })
+            ? 'health_shape'
+            : !isClaudeCodeFamilyRequest(req.headers, inbound, { routing: routingNow, rawBodyBytes })
+              ? 'not_official'
+              : null
+        : null
+    if (claudeCodeOnlyReject) {
       stats.errors++
       const errorResult = claudeCodeOnlyError()
       logBag.final_state = 'claude_code_only'
       logBag.error_code = ErrorCode.CLAUDE_CODE_ONLY
       logBag.error_message = errorResult.body?.error?.message || null
+      logBag.error_details = claudeCodeOnlyRejectionDetails(req.headers, inbound, {
+        routing: routingNow,
+        rawBodyBytes,
+        reason: claudeCodeOnlyReject,
+      })
       res.statusCode = errorResult.status
       return json(res, errorResult.status, errorResult.body)
     }
