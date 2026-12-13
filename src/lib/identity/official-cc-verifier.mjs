@@ -893,6 +893,7 @@ export function verifyBillingHeader(
     fp3: '',
     entrypoint: '',
     cch: '',
+    isSubagent: false,
     fp3Verified: false,
     cchVerified: false,
     hasTrailingContent: false,
@@ -939,6 +940,9 @@ export function verifyBillingHeader(
   } else {
     base.entrypoint = epField[1].toLowerCase()
   }
+
+  // Optional cc_is_subagent=true (set by the CLI for Task/Explore child agents)
+  base.isSubagent = /(?:^|[;\s])cc_is_subagent=true(?:;|\s|$)/i.test(firstLine)
 
   // Optional cch=<5hex> (reject cch=00000 or invalid format)
   const cchField = /\bcch=([^;\s]*)/i.exec(firstLine)
@@ -1127,6 +1131,39 @@ function isQuotaProbeBody(body) {
   return singleTurnText(messages[0].content) === 'quota'
 }
 
+// CLI connection probe (e.g. JetBrains plugin launch): max_tokens=1 + short single-turn text,
+// verified billing header + exactly one official identity system block, no tools.
+function isCliConnectionProbeBody(body, billing, blocks) {
+  if (body?.max_tokens !== 1 || body.stream === true) return false
+  if (Array.isArray(body.tools) ? body.tools.length : body.tools != null) return false
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  if (messages.length !== 1 || messages[0]?.role !== 'user') return false
+  const text = singleTurnText(messages[0].content)
+  if (typeof text !== 'string') return false
+  const trimmed = text.trim()
+  if (trimmed.length < 1 || trimmed.length > 16) return false
+  if (!billing.present || !billing.valid) return false
+  if (blocks.length !== 2) return false
+  const second = String(blocks[1] || '').trim()
+  return OFFICIAL_IDENTITY_PREFIXES.some((prefix) => second.startsWith(prefix))
+}
+
+// Explore / child subagent with a reduced read-only toolset (no Edit): requires verified billing
+// flagged cc_is_subagent=true, official identity anchor followed by a child-only prompt, and Read.
+function isChildSubagentWithReadTool(billing, blocks, anchorIdx, tools) {
+  if (!billing.present || !billing.valid || !billing.isSubagent) return false
+  if (!isAnchoredOfficialPrefix(blocks[anchorIdx], { allowChild: false, allowTitle: false })) return false
+  const child = String(blocks[anchorIdx + 1] || '').trim()
+  if (!OFFICIAL_CHILD_ONLY_PREFIXES.some((p) => child.startsWith(p))) return false
+  if (!Array.isArray(tools) || tools.length === 0) return false
+  return tools.some((tool) => {
+    if (!tool || typeof tool !== 'object') return false
+    const toolType = typeof tool.type === 'string' ? tool.type.trim() : ''
+    if (toolType && toolType !== 'custom') return false
+    return tool.name === 'Read'
+  })
+}
+
 function isSideQueryBody(body, billing, blocks) {
   if (!billing.present || !billing.valid) return false
   const second = String(blocks[1] || '')
@@ -1273,6 +1310,12 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
       return makeResult('official_auxiliary')
     }
 
+    // Tier 2b': CLI connection probe (e.g. JetBrains plugin launch: max_tokens=1, "Hi", no tools)
+    // with verified billing header + single official identity system block.
+    if (isCliConnectionProbeBody(safeBody, billing, blocks)) {
+      return makeResult('official_auxiliary')
+    }
+
     // Tier 2c: WebSearch / WebFetch side queries (no claude-code beta required)
     if (isSideQueryBody(safeBody, billing, blocks)) {
       return makeResult('official_auxiliary')
@@ -1306,7 +1349,11 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     if (!isAnchoredOfficialPrefix(anchorBlock, { allowChild: true, allowTitle: zeroTools })) {
       return makeResult('spoofed_cc', ['missing_official_system_prefix'])
     }
-    if (!(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) && !hasCoreTools) {
+    if (
+      !(isExplicitAuxClass || (zeroTools && isChildOrTitleOnly)) &&
+      !hasCoreTools &&
+      !(!hasNonOfficialTools && isChildSubagentWithReadTool(billing, blocks, anchorIdx, tools))
+    ) {
       return makeResult('spoofed_cc', ['missing_standard_tools'])
     }
 
@@ -1370,7 +1417,7 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
     if (!validSystem) {
       return makeResult('third_party', ['missing_official_system_prefix'])
     }
-    if (!isProxiedAux && !hasCoreTools) {
+    if (!isProxiedAux && !hasCoreTools && !isChildSubagentWithReadTool(billing, blocks, 1, tools)) {
       return makeResult('third_party', ['missing_standard_tools'])
     }
     return makeResult('official_proxied')

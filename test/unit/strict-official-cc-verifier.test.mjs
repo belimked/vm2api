@@ -1479,3 +1479,121 @@ test('Windows PowerShell mode satisfies shell core-tool requirement alongside Ba
   assert.equal(spoofedRes.tier, 'spoofed_cc')
   assert.ok(spoofedRes.failReasons.includes('fp3_mismatch'))
 })
+
+// Real Claude Code CLI 2.1.258 captures (JetBrains plugin connection probe + Explore subagent).
+const CLI_258_SESSION = 'e42e6893-d05b-4de2-9a0c-bd0d06d73651'
+const CLI_258_USER_ID = JSON.stringify({
+  device_id: 'c5e7148fbed0b71bb347abe6c8cb67c26618a50fa1ff2d3699f63393a25813f9',
+  account_uuid: '',
+  session_id: CLI_258_SESSION,
+})
+const CLI_258_EXPLORE_PROMPT =
+  "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude. You excel at thoroughly navigating and exploring codebases.\n\n=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===\nThis is a READ-ONLY exploration task."
+
+function makeCli258Headers(overrides = {}) {
+  return makeDirectHeaders({
+    'user-agent': 'claude-cli/2.1.258 (external, cli)',
+    'x-stainless-arch': 'arm64',
+    'x-stainless-runtime-version': 'v24.3.0',
+    'x-stainless-package-version': '0.94.0',
+    'x-claude-code-session-id': CLI_258_SESSION,
+    'anthropic-beta':
+      'claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07',
+    ...overrides,
+  })
+}
+
+function makeHiProbeBody({ text = 'Hi', identity = "You are Claude Code, Anthropic's official CLI for Claude.", ...overrides } = {}) {
+  return {
+    model: 'claude-opus-5-5',
+    max_tokens: 1,
+    system: [
+      { type: 'text', text: billingLine('2.1.258', text) },
+      { type: 'text', text: identity },
+    ],
+    messages: [{ role: 'user', content: [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] }],
+    metadata: { user_id: CLI_258_USER_ID },
+    tools: [],
+    ...overrides,
+  }
+}
+
+const CLI_258_EXPLORE_TOOLS = ['Bash', 'Read', 'Skill', 'ToolSearch', 'DeferredToolPlaceholder', 'SubagentHandback'].map(
+  (name) => ({ name, description: `${name} tool`, input_schema: { type: 'object', properties: {} } }),
+)
+
+function makeExploreBody({
+  billingExtra = 'cc_is_subagent=true;',
+  childPrompt = CLI_258_EXPLORE_PROMPT,
+  tools = CLI_258_EXPLORE_TOOLS,
+} = {}) {
+  const firstText = 'Codebase: ~/cdnps (Go, MySQL). Find where edge nodes register with the master.'
+  return {
+    model: 'claude-opus-5-5',
+    max_tokens: 128000,
+    stream: true,
+    thinking: { type: 'adaptive', display: 'updates' },
+    system: [
+      { type: 'text', text: billingLine('2.1.258', firstText, 'cli', billingExtra) },
+      {
+        type: 'text',
+        text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        cache_control: { type: 'ephemeral' },
+      },
+      { type: 'text', text: childPrompt, cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [{ role: 'user', content: [{ type: 'text', text: firstText }] }],
+    tools,
+    metadata: { user_id: CLI_258_USER_ID },
+  }
+}
+
+test('CLI 2.1.258 JetBrains connection probe ("Hi", max_tokens=1) is official_auxiliary; near-misses stay rejected', () => {
+  const headers = makeCli258Headers()
+  const ok = verifyOfficialClaudeCode(headers, makeHiProbeBody())
+  assert.equal(ok.official, true, JSON.stringify(ok.failReasons))
+  assert.equal(ok.tier, 'official_auxiliary')
+
+  const cases = [
+    ['max_tokens_2', makeHiProbeBody({ max_tokens: 2 })],
+    ['one_tool', makeHiProbeBody({ tools: [{ name: 'Read', input_schema: { type: 'object' } }] })],
+    [
+      'two_messages',
+      makeHiProbeBody({
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+          { role: 'user', content: [{ type: 'text', text: 'Hi' }] },
+        ],
+      }),
+    ],
+    ['long_text_40', makeHiProbeBody({ text: 'x'.repeat(40) })],
+    ['non_official_identity', makeHiProbeBody({ identity: 'You are a helpful coding assistant.' })],
+  ]
+  for (const [label, body] of cases) {
+    const res = verifyOfficialClaudeCode(headers, body)
+    assert.equal(res.official, false, label)
+  }
+})
+
+test('CLI 2.1.258 Explore subagent (cc_is_subagent, Read without Edit) is official; near-misses stay rejected', () => {
+  const headers = makeCli258Headers({
+    'x-claude-code-session-id': CLI_258_SESSION,
+    'anthropic-beta':
+      'claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,advanced-tool-use-2025-11-20,effort-2025-11-24',
+  })
+  const ok = verifyOfficialClaudeCode(headers, makeExploreBody())
+  assert.equal(ok.official, true, JSON.stringify(ok.failReasons))
+  assert.equal(ok.tier, 'official_direct')
+  assert.equal(ok.billing.isSubagent, true)
+
+  const cases = [
+    ['no_cc_is_subagent', makeExploreBody({ billingExtra: '' })],
+    ['no_read_tool', makeExploreBody({ tools: CLI_258_EXPLORE_TOOLS.filter((t) => t.name !== 'Read') })],
+    ['non_child_prompt', makeExploreBody({ childPrompt: 'You are a helpful file search assistant.' })],
+  ]
+  for (const [label, body] of cases) {
+    const res = verifyOfficialClaudeCode(headers, body)
+    assert.equal(res.official, false, label)
+    assert.equal(res.tier, 'spoofed_cc', label)
+  }
+})
