@@ -54,6 +54,7 @@ const CODE_MAP = {
   // request itself is what fails. Its message says "identical error signature (<hash>)",
   // which is a hash of status:code, not a thinking signature.
   poison_abort: 'request',
+  request_stalls_cli: 'request',
   gateway_rate_limit: 'rate_limit',
   api_key_rate_limit: 'rate_limit',
   upstream_rate_limit: 'rate_limit',

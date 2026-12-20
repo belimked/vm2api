@@ -32,7 +32,7 @@ import { requestKernelReloadWhenIdle } from '../transport/rust-kernel-supervisor
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
 import { isAuthCooldownReason } from './schedule-eligibility.mjs'
-import { PoisonRequestGuard } from './poison-request-guard.mjs'
+import { PoisonRequestGuard, requestBytes as poisonRequestBytes } from './poison-request-guard.mjs'
 import { inferRateLimitWindow } from './rate-limit-service.mjs'
 import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
 import {
@@ -168,6 +168,9 @@ const DEFAULTS = {
   poison_request_window_ms: 30 * 60_000,
   poison_request_quarantine_ms: 10 * 60_000,
   poison_request_vm_sessions: 2,
+  // A request at least this large whose body the slot CLI would not take within the kernel's
+  // stdin deadline is refused (400) instead of being replayed on other slots. 0 disables.
+  stdin_stall_min_request_kib: 512,
   delivery_mode: 'realtime',
   max_same_account_retries: 1,
   same_account_retry_delay_ms: 500,
@@ -616,14 +619,76 @@ function isCredentialDeath(policy) {
   return policy?.action === 'disable' || policy?.reason === 'oauth_no_refresh' || policy?.reason === 'oauth_revoked'
 }
 
+const CLI_STDIN_STALL = /native stdin write blocked/i
+
+/**
+ * The kernel could not write this request into the slot's multiplexed CLI before its stdin
+ * deadline ("native stdin write blocked for 10s"). The kernel then restarts that CLI, which
+ * drops every other job on the slot. Replaying the same large body on the next slot does the
+ * same there, so a stall on a large request is treated as a property of the request.
+ */
+function isCliStdinStall(result) {
+  if (result?.committed) return false
+  const text = `${result?.body?.error?.message || ''} ${result?.error?.message || ''} ${result?.message || ''}`
+  return CLI_STDIN_STALL.test(text)
+}
+
+function stdinStallMinBytes(config) {
+  const raw = config?.stdin_stall_min_request_kib
+  const kib = raw == null ? DEFAULTS.stdin_stall_min_request_kib : Number(raw)
+  return Number.isFinite(kib) && kib > 0 ? Math.round(kib * 1024) : 0
+}
+
+function stdinStallBody(bytes) {
+  return {
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      code: ErrorCode.REQUEST_STALLS_CLI,
+      message:
+        `This request (about ${kb(bytes)} KB) stalled the worker before it could be sent upstream, ` +
+        'so it is not retried on other workers. Rewind to an earlier point (Esc Esc or /rewind) or start a new session; ' +
+        '/compact sends the whole conversation, so it is refused too. ' +
+        `此请求（约 ${kb(bytes)} KB）在送往上游前就卡住了 worker，不再换 worker 重试。` +
+        '请回退到更早的位置（Esc Esc 或 /rewind）或新开会话；/compact 会发送整段对话，同样会被拒绝。',
+      details: { request_kb: kb(bytes), retryable: false },
+    },
+  }
+}
+
 function isSilentCliTimeout(policy, result) {
+  if (policy?.reason === 'request_stalls_cli') return true
   if ((policy?.reason !== 'provider_timeout' && policy?.reason !== 'worker_timeout') || result?.committed) return false
   const text = `${result?.error?.message || ''} ${result?.body?.error?.message || ''} ${result?.message || ''}`
   return /no CLI frame/i.test(text)
 }
 
-function quarantinedResult({ failures, retryAfterSec }) {
+function quarantinedResult({ failures, retryAfterSec, kind }) {
   const minutes = Math.max(1, Math.ceil(retryAfterSec / 60))
+  if (kind === 'stdin_stall') {
+    return {
+      ok: false,
+      status: 400,
+      via: 'pool-failover',
+      terminalState: 'rejected',
+      finalState: 'rejected',
+      attemptCount: 0,
+      body: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          code: ErrorCode.REQUEST_QUARANTINED,
+          message:
+            "This conversation's last request stalled the worker before it could be sent upstream, " +
+            `so it is refused for about ${minutes} min. ` +
+            'Rewind to an earlier point (Esc Esc or /rewind) or start a new session; /compact sends the whole conversation, so it is refused too. ' +
+            `此对话的最近一次请求在送往上游前就卡住了 worker，约 ${minutes} 分钟内直接拒绝；` +
+            '请回退到更早的位置（Esc Esc 或 /rewind）或新开会话，/compact 会发送整段对话，同样会被拒绝。',
+          details: { failures, kind },
+        },
+      },
+    }
+  }
   return {
     ok: false,
     status: 400,
@@ -837,10 +902,13 @@ export class FailoverRunner {
 
   noteSilentTimeout(stickyKey, canonicalBody, selected, policy, result) {
     if (!stickyKey || !isSilentCliTimeout(policy, result)) return
-    this.poisonGuard.recordSilentTimeout(stickyKey, canonicalBody, {
-      vm_id: selected?.vmId,
-      account_id: selected?.accountId,
-    })
+    const stall = policy?.reason === 'request_stalls_cli'
+    this.poisonGuard.recordSilentTimeout(
+      stickyKey,
+      canonicalBody,
+      { vm_id: selected?.vmId, account_id: selected?.accountId },
+      stall ? { immediate: true, kind: 'stdin_stall' } : undefined,
+    )
   }
 
   noteUnitHealth(selected, policy, result, { sessionKey = null } = {}) {
@@ -1045,7 +1113,12 @@ export class FailoverRunner {
 
   async run(args = {}) {
     const sessionKey = String(args.inboundIdentity?.sessionId || args.stickyKey || '')
-    const quarantined = args.pinVmId ? null : this.poisonGuard.check(sessionKey, args.canonicalBody)
+    // Failures are recorded under `stickyKey || resolvedSessionId`; look under both names.
+    const stickyName = String(args.stickyKey || '')
+    const quarantined = args.pinVmId
+      ? null
+      : this.poisonGuard.check(sessionKey, args.canonicalBody) ||
+        (stickyName && stickyName !== sessionKey ? this.poisonGuard.check(stickyName, args.canonicalBody) : null)
     if (quarantined) return quarantinedResult(quarantined)
     // Same-session concurrency=1 FIFO serialization is owned solely by Rust `SessionGate`.
     return this.runOnce(args)
@@ -1757,6 +1830,22 @@ export class FailoverRunner {
                   details: { ...(result?.body?.error?.details || {}), retryable: false },
                 },
               },
+            }
+          }
+
+          if (!pinVmId && policy.action !== 'stop' && isCliStdinStall(result)) {
+            const minBytes = stdinStallMinBytes(this.config)
+            const bytes = minBytes > 0 ? poisonRequestBytes(canonicalBody) : 0
+            if (minBytes > 0 && bytes >= minBytes) {
+              policy = { scope: 'request', action: 'stop', reason: 'request_stalls_cli', cooldownUntil: null }
+              result = {
+                ...result,
+                ok: false,
+                status: 400,
+                transportError: false,
+                terminalState: 'rejected',
+                body: stdinStallBody(bytes),
+              }
             }
           }
 

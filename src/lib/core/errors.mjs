@@ -70,6 +70,7 @@ export const ErrorCode = {
   UPSTREAM_TIMEOUT: 'upstream_timeout',
   REQUEST_QUARANTINED: 'request_quarantined',
   REQUEST_TOO_LARGE_FOR_SLOT: 'request_too_large_for_slot',
+  REQUEST_STALLS_CLI: 'request_stalls_cli',
   UPSTREAM_ERROR: 'upstream_error',
   UPSTREAM_NETWORK: 'upstream_network_error',
   UPSTREAM_STREAM_INTERRUPTED: 'upstream_stream_interrupted',

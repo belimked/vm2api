@@ -3279,6 +3279,79 @@ test('once two sessions went silent on a VM, a larger request is served by anoth
   assert.deepEqual(served, ['vm-01'], 'small requests still use it')
 })
 
+// --- CLI stdin stall --------------------------------------------------------
+
+function stdinStall() {
+  return {
+    ok: false,
+    status: 503,
+    committed: false,
+    terminalState: 'rejected',
+    body: {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'kernel_unavailable',
+        message: 'Slot kernel is unavailable or unreachable: native stdin write blocked for 10s',
+      },
+    },
+  }
+}
+
+test('a large request that stalls the CLI stdin is refused at once, not replayed on other seats', async () => {
+  const { send, served } = ceilingHarness([candidate(1), candidate(2), candidate(3)])
+  const out = await send(600, 'big', { outcome: stdinStall })
+  assert.deepEqual(served, ['vm-01'], 'only the first seat saw it')
+  assert.equal(out.status, 400)
+  assert.equal(out.body.error.type, 'invalid_request_error')
+  assert.equal(out.body.error.code, 'request_stalls_cli')
+  assert.match(out.body.error.message, /rewind|new session/i)
+  served.length = 0
+  const again = await send(600, 'big', { outcome: success() })
+  assert.deepEqual(served, [], 'the client retry is refused without a kernel job')
+  assert.equal(again.status, 400)
+  assert.equal(again.body.error.code, 'request_quarantined')
+  assert.equal(again.body.error.details.kind, 'stdin_stall')
+  served.length = 0
+  const other = await send(600, 'other')
+  assert.equal(other.ok, true, 'other sessions are unaffected')
+})
+
+test('a small request caught in a CLI stdin stall still fails over as before', async () => {
+  const { send, served } = ceilingHarness([candidate(1), candidate(2)])
+  const firstStalls = (seat) => (seat.vmId === 'vm-01' ? stdinStall() : success())
+  const out = await send(20, 'small', { outcome: firstStalls })
+  assert.equal(out.ok, true)
+  assert.deepEqual(served, ['vm-01', 'vm-02'])
+  served.length = 0
+  const next = await send(20, 'small', { outcome: success() })
+  assert.equal(next.ok, true, 'no quarantine for the small one')
+})
+
+test('stdin_stall_min_request_kib 0 turns the stall refusal off', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const runner = new FailoverRunner({
+    scheduler,
+    config: { max_same_account_retries: 0, stdin_stall_min_request_kib: 0 },
+  })
+  runner.poisonGuard.logger = { warn() {} }
+  const served = []
+  const out = await runner.run({
+    requestId: 'req-off',
+    canonicalBody: bigBody(600),
+    model: 'claude-opus-test',
+    stream: false,
+    stickyKey: 'sess:off',
+    stickyKeys: ['sess:off'],
+    callAttempt: ({ candidate: seat }) => {
+      served.push(seat.vmId)
+      return seat.vmId === 'vm-01' ? stdinStall() : success()
+    },
+  })
+  assert.equal(out.ok, true)
+  assert.deepEqual(served, ['vm-01', 'vm-02'])
+})
+
 test('with no other seat the oversized request is refused with a clear 400 and sends nothing', async () => {
   const { send, served } = ceilingHarness([candidate(1)])
   await send(60, 'a', { outcome: silentTimeout })

@@ -171,12 +171,17 @@ export class PoisonRequestGuard {
       until: entry.until,
       retryAfterSec: Math.max(1, Math.ceil((entry.until - now) / 1000)),
       failures: entry.count,
+      kind: entry.kind || 'silent',
       request: entry.request,
     }
   }
 
-  /** A hop on this session ended in a silent CLI timeout. */
-  recordSilentTimeout(sessionKey, body, context = {}) {
+  /**
+   * A hop on this session ended in a silent CLI timeout, or (kind 'stdin_stall') its body
+   * could not even be written to the slot's CLI. A stall restarts the whole multiplexed CLI
+   * and drops every other job on it, so `immediate` quarantines on the first one.
+   */
+  recordSilentTimeout(sessionKey, body, context = {}, { immediate = false, kind = 'silent' } = {}) {
     if (!this.enabled || !sessionKey) return null
     const digests = messageDigests(body)
     if (!digests) return null
@@ -185,7 +190,7 @@ export class PoisonRequestGuard {
     const prev = this.entries.get(sessionKey)
     const related = !!prev && now - prev.lastAt <= this.windowMs && startsWith(digests, prev.digests)
     const count = related ? prev.count + 1 : 1
-    const quarantined = count >= this.threshold
+    const quarantined = immediate || count >= this.threshold
     const request = describeRequest(body)
     this.entries.delete(sessionKey)
     this.entries.set(sessionKey, {
@@ -194,12 +199,14 @@ export class PoisonRequestGuard {
       firstAt: related ? prev.firstAt : now,
       lastAt: now,
       until: quarantined ? now + this.quarantineMs : 0,
+      kind,
       request,
     })
     while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value)
     this.logger.warn(
       `[poison-request] ${JSON.stringify({
         session: sessionKey,
+        kind,
         failures: count,
         quarantined,
         quarantine_ms: quarantined ? this.quarantineMs : 0,
