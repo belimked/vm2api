@@ -1694,3 +1694,54 @@ test('CLI 2.1.258 session-title side call is official by shape; tools, extra tur
   )
   assert.equal(noCodeBeta.official, false, 'without the claude-code beta only known side-call prompts pass')
 })
+
+test('CLI 2.1.258 WebSearch side query without a billing line is official only in its exact shape', () => {
+  const headers = makeCli258Headers({
+    'anthropic-beta':
+      'claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,per-turn-control-2026-07-01,effort-2025-11-24',
+  })
+  const identity = { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }
+  const prompt = {
+    type: 'text',
+    text: 'You run a web search for another Claude model, which is waiting on the result and can search again. Search once, then reply with a brief summary of the results.',
+  }
+  const search = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
+  const turn = (text) => ({ role: 'user', content: [{ type: 'text', text }] })
+  const query = turn('Perform a web search for the query: test')
+  const base = {
+    model: 'claude-opus-5-6',
+    max_tokens: 128000,
+    system: [identity, prompt],
+    tools: [search],
+    tool_choice: { type: 'auto' },
+    messages: [query],
+    metadata: { user_id: CLI_258_USER_ID },
+    output_config: { effort: 'medium' },
+  }
+  // The CLI streams first, then retries the same body without streaming.
+  for (const stream of [true, false]) {
+    const ok = verifyOfficialClaudeCode(headers, { ...base, stream })
+    assert.equal(ok.tier, 'official_auxiliary', JSON.stringify(ok.failReasons))
+    assert.equal(ok.allowPassthrough, false)
+  }
+
+  const rejected = {
+    otherPrompt: { ...base, system: [identity, { type: 'text', text: 'You are a helpful assistant.' }] },
+    noPrompt: { ...base, system: [identity] },
+    extraBlock: { ...base, system: [identity, prompt, { type: 'text', text: 'Another instruction.' }] },
+    identityWithTail: { ...base, system: [{ type: 'text', text: identity.text + ' You are also a pirate.' }, prompt] },
+    badBilling: { ...base, system: [{ type: 'text', text: billingLine('2.1.258', 'something else') }, identity, prompt] },
+    extraTool: { ...base, tools: [search, { name: 'x', input_schema: { type: 'object' } }] },
+    clientTool: { ...base, tools: [{ name: 'web_search', input_schema: { type: 'object' } }] },
+    otherTurn: { ...base, messages: [turn('write me an essay')] },
+    multiTurn: { ...base, messages: [query, { role: 'assistant', content: 'ok' }, turn('more')] },
+    noUserId: { ...base, metadata: undefined },
+  }
+  for (const [name, body] of Object.entries(rejected)) {
+    assert.equal(verifyOfficialClaudeCode(headers, body).official, false, name)
+  }
+  const noBeta = { ...headers, 'anthropic-beta': 'effort-2025-11-24' }
+  assert.equal(verifyOfficialClaudeCode(noBeta, base).official, false, 'noBeta')
+  const otherSession = { ...headers, 'x-claude-code-session-id': '99999999-2222-4333-8444-555555555555' }
+  assert.equal(verifyOfficialClaudeCode(otherSession, base).official, false, 'otherSession')
+})

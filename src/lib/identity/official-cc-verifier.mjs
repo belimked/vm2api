@@ -168,6 +168,10 @@ const SIDE_QUERY_IDENTITY_PREFIXES = Object.freeze([
   "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
 ])
 
+// System prompt of the WebSearch tool's search turn (present in the 2.1.321 and 2.1.337 CLI builds).
+const WEB_SEARCH_SIDE_QUERY_PROMPT_PREFIX =
+  'You run a web search for another Claude model, which is waiting on the result'
+
 const OFFICIAL_TITLE_PREFIXES = Object.freeze([
   'You write short session titles',
   'You are naming a coding session so the user can pick it out of a long list of sessions.',
@@ -1188,6 +1192,20 @@ function isCliStructuralSideCall(body, billing, blocks) {
   return typeof singleTurnText(messages[0].content) === 'string'
 }
 
+/** The WebSearch tool's search turn: only the server `web_search` tool, one fixed-prefix user turn. */
+function isWebSearchTurn(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : []
+  const tools = Array.isArray(body?.tools) ? body.tools : []
+  return (
+    messages.length === 1 &&
+    messages[0]?.role === 'user' &&
+    tools.length === 1 &&
+    /^web_search_\d+$/.test(String(tools[0]?.type ?? '')) &&
+    tools[0]?.name === 'web_search' &&
+    (singleTurnText(messages[0].content) ?? '').startsWith('Perform a web search for the query: ')
+  )
+}
+
 function isSideQueryBody(body, billing, blocks) {
   if (!billing.present || !billing.valid) return false
   const second = String(blocks[1] || '')
@@ -1198,12 +1216,21 @@ function isSideQueryBody(body, billing, blocks) {
   const tools = body?.tools == null ? [] : body.tools
   if (!Array.isArray(tools)) return false
   if (tools.length === 0) return text.startsWith('\nWeb page content:\n---\n')
-  return (
-    tools.length === 1 &&
-    /^web_search_\d+$/.test(String(tools[0]?.type ?? '')) &&
-    tools[0]?.name === 'web_search' &&
-    text.startsWith('Perform a web search for the query: ')
-  )
+  return isWebSearchTurn(body)
+}
+
+/**
+ * WebSearch side query from a CLI that sends no billing line at all (captured from 2.1.258, whose
+ * main turns carry none either). The caller has already checked the full header set (with the
+ * claude-code beta), strict user_id and session match. The CLI's own search prompt stands in for
+ * the billing line: exactly [bare identity, search prompt], only the server `web_search` tool, one
+ * fixed-prefix user turn. A billing line that is present must still verify (isSideQueryBody).
+ */
+function isUnbilledWebSearchSideQuery(body, billing, blocks) {
+  if (billing.present || blocks.length !== 2) return false
+  if (!SIDE_QUERY_IDENTITY_PREFIXES.includes(String(blocks[0] || '').trim())) return false
+  if (!String(blocks[1] || '').startsWith(WEB_SEARCH_SIDE_QUERY_PROMPT_PREFIX)) return false
+  return isWebSearchTurn(body)
 }
 
 function hasTranscriptOrClassifyTool(body) {
@@ -1342,6 +1369,11 @@ export function verifyOfficialClaudeCode(reqOrHeaders = {}, body = {}, opts = {}
 
     // Tier 2c: WebSearch / WebFetch side queries (no claude-code beta required)
     if (isSideQueryBody(safeBody, billing, blocks)) {
+      return makeResult('official_auxiliary')
+    }
+
+    // Tier 2c': WebSearch side query from a CLI that sends no billing line (claude-code beta required)
+    if (headerCheck.hasCodeBeta && isUnbilledWebSearchSideQuery(safeBody, billing, blocks)) {
       return makeResult('official_auxiliary')
     }
 
