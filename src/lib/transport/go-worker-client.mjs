@@ -3257,15 +3257,26 @@ function trackDownstreamEvents(onEvent) {
  * committed result is recovered too: with no downstream writer nothing was
  * sent; with one, `downstream` says what was sent and only the missing
  * block stops and terminal frames are appended.
+ *
+ * Hops without native handoff (the auto-mode classifier) relay the provider's
+ * own message_delta/message_stop before the kernel appends its 502 verdict. A
+ * streaming client already holds that ending, so the result stays untouched;
+ * `bufferedDownstream` marks a writer that only assembles a non-stream reply
+ * in memory, where the caller still needs the 200 and no frame is appended.
  */
 export function recoverThinkingOnlyMaxTokens(
   result,
-  { onEvent, onCommit, downstream = null, strictPassthrough = false } = {},
+  { onEvent, onCommit, downstream = null, strictPassthrough = false, bufferedDownstream = false } = {},
 ) {
   if (strictPassthrough === true) return result
   const facts = result?.providerResult
   const writer = typeof onEvent === 'function'
-  if (!isRecoverableThinkingOnly(result) || (result.committed && writer && (!downstream || downstream.terminal)))
+  const terminalSent = !!result?.committed && writer && downstream?.terminal === true
+  if (
+    !isRecoverableThinkingOnly(result) ||
+    (result.committed && writer && !downstream) ||
+    (terminalSent && bufferedDownstream !== true)
+  )
     return result
   const usage = facts.usage
   const body = {
@@ -3280,7 +3291,7 @@ export function recoverThinkingOnlyMaxTokens(
   }
   return (async () => {
     let committed = !!result.committed
-    if (writer) {
+    if (writer && !terminalSent) {
       if (!committed) onCommit?.()
       const started = committed && downstream?.messageStarted === true
       committed = true

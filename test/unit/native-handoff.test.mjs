@@ -1455,9 +1455,11 @@ for (const deliveryMode of ['realtime', 'verified']) {
   })
 }
 
-for (const stream of [false, true]) {
+// relayed: no native handoff (as for the auto-mode classifier), so the provider's own terminal
+// frames are relayed before the kernel appends its 502 verdict.
+for (const { stream, relayed } of [{ stream: false }, { stream: true }, { stream: false, relayed: true }]) {
   unixTest(
-    `thinking-only max_tokens recovery answers 200 through the protocol handler (stream=${stream})`,
+    `thinking-only max_tokens recovery answers 200 through the protocol handler (stream=${stream}${relayed ? ', relayed terminal' : ''})`,
     async (t) => {
       const facts = {
         schema_version: 2,
@@ -1489,8 +1491,12 @@ for (const stream of [false, true]) {
         res.write(start({ ...summary(), message_id: facts.message_id }))
         res.write(frame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }))
         res.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } }))
+        if (relayed) {
+          res.write(frame({ type: 'content_block_stop', index: 0 }))
+          res.write(terminalFrames(facts, { output_tokens: 64 }))
+        }
         res.write(frame({ type: 'error', error: { type: 'api_error', message: facts.validation_error.message } }))
-        res.write(resultFrame(facts))
+        res.write(relayed ? frame(facts) : resultFrame(facts))
         res.end()
       })
       await new Promise((resolve) => kernel.listen(socketPath, resolve))
@@ -1503,7 +1509,7 @@ for (const stream of [false, true]) {
         ok: true,
         runtime_variant: 'crag-v2',
         gateway_policy_v1: true,
-        capabilities: ['native_handoff_v1', 'provider_result_v2'],
+        capabilities: relayed ? ['provider_result_v2'] : ['native_handoff_v1', 'provider_result_v2'],
       }
       const exec = {
         vmId: 'vm-thinking-only',

@@ -132,6 +132,23 @@ test('committed stream without tracking or with a terminal frame already sent st
   }
 })
 
+test('in-memory assembly recovers after a relayed terminal without appending frames', async () => {
+  const lines = []
+  let commits = 0
+  const out = await recoverThinkingOnlyMaxTokens(failed({}, { committed: true }), {
+    onEvent: async (line) => lines.push(line),
+    onCommit: () => commits++,
+    downstream: { messageStarted: true, terminal: true, open: new Set() },
+    bufferedDownstream: true,
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.status, 200)
+  assert.equal(out.body.stop_reason, 'max_tokens')
+  assert.deepEqual(out.body.content, [])
+  assert.deepEqual(lines, [])
+  assert.equal(commits, 0)
+})
+
 test('recovered native handoff reply passes the shared completion contract', async () => {
   for (const committed of [false, true]) {
     const out = await recoverThinkingOnlyMaxTokens(failed({}, { nativeHandoff: true, committed }))

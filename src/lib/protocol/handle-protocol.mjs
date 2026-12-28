@@ -1378,6 +1378,7 @@ export function createHandleProtocol(deps) {
       slotEpoch,
       onEnvelope,
       onOutboundHeaders,
+      bufferedDownstream: true,
       onEvent: async (line) => {
         if (skipResponseHeaders(line)) return
         applyClaudeSSELineToMessage(restoreToolNamesInSSELine(line, toolNames), assembler)
