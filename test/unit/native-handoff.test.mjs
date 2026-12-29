@@ -1457,9 +1457,18 @@ for (const deliveryMode of ['realtime', 'verified']) {
 
 // relayed: no native handoff (as for the auto-mode classifier), so the provider's own terminal
 // frames are relayed before the kernel appends its 502 verdict.
-for (const { stream, relayed } of [{ stream: false }, { stream: true }, { stream: false, relayed: true }]) {
+// noFacts: production hops where no usable kin_provider_result reaches the gateway, only the verdict.
+for (const { stream, relayed, noFacts, shape } of [
+  { stream: false },
+  { stream: true },
+  { stream: false, relayed: true },
+  { stream: false, relayed: true, noFacts: true },
+  { stream: false, relayed: true, noFacts: true, shape: 'signed' },
+  { stream: false, relayed: true, noFacts: true, shape: 'redacted' },
+  { stream: false, relayed: true, noFacts: true, shape: 'empty text' },
+]) {
   unixTest(
-    `thinking-only max_tokens recovery answers 200 through the protocol handler (stream=${stream}${relayed ? ', relayed terminal' : ''})`,
+    `thinking-only max_tokens recovery answers 200 through the protocol handler (stream=${stream}${relayed ? ', relayed terminal' : ''}${noFacts ? ', no provider facts' : ''}${shape ? `, ${shape}` : ''})`,
     async (t) => {
       const facts = {
         schema_version: 2,
@@ -1490,13 +1499,26 @@ for (const { stream, relayed } of [{ stream: false }, { stream: true }, { stream
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         res.write(start({ ...summary(), message_id: facts.message_id }))
         res.write(frame({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }))
-        res.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } }))
+        // redact-thinking streams only token estimates, then the signature.
+        const delta =
+          shape === 'redacted'
+            ? { type: 'thinking_delta', thinking: '', estimated_tokens: 50 }
+            : { type: 'thinking_delta', thinking: 'hmm' }
+        res.write(frame({ type: 'content_block_delta', index: 0, delta }))
+        if (shape === 'signed' || shape === 'redacted') {
+          const signed = { type: 'signature_delta', signature: 'c2ln' }
+          res.write(frame({ type: 'content_block_delta', index: 0, delta: signed }))
+        }
         if (relayed) {
           res.write(frame({ type: 'content_block_stop', index: 0 }))
+          if (shape === 'empty text') {
+            res.write(frame({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }))
+            res.write(frame({ type: 'content_block_stop', index: 1 }))
+          }
           res.write(terminalFrames(facts, { output_tokens: 64 }))
         }
         res.write(frame({ type: 'error', error: { type: 'api_error', message: facts.validation_error.message } }))
-        res.write(relayed ? frame(facts) : resultFrame(facts))
+        if (!noFacts) res.write(relayed ? frame(facts) : resultFrame(facts))
         res.end()
       })
       await new Promise((resolve) => kernel.listen(socketPath, resolve))
@@ -1617,8 +1639,13 @@ for (const { stream, relayed } of [{ stream: false }, { stream: true }, { stream
         const body = JSON.parse(text)
         assert.equal(body.type, 'message')
         assert.equal(body.id, facts.message_id)
-        assert.deepEqual(body.content, [])
+        assert.ok(
+          body.content.every((block) => block.type === 'thinking'),
+          text,
+        )
+        if (!noFacts) assert.deepEqual(body.content, [])
         assert.equal(body.stop_reason, 'max_tokens')
+        assert.equal(body.usage.output_tokens, 64)
       }
       assert.equal(kernelRequests, 1, 'the recovered reply is not re-run on the same account')
       assert.deepEqual(cooldowns, [])

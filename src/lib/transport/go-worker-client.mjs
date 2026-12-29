@@ -3223,7 +3223,7 @@ function recoveredThinkingOnlyFacts(facts) {
  * (realtime delivery commits on the first thinking delta).
  */
 function trackDownstreamEvents(onEvent) {
-  const state = { messageStarted: false, terminal: false, open: new Set() }
+  const state = { messageStarted: false, messageId: null, toolOutput: false, terminal: false, open: new Set() }
   if (typeof onEvent !== 'function') return { onEvent, state }
   return {
     state,
@@ -3232,15 +3232,47 @@ function trackDownstreamEvents(onEvent) {
       if (text.startsWith('data:') && !text.includes('"type":"content_block_delta"')) {
         try {
           const event = JSON.parse(text.slice(5))
-          if (event?.type === 'message_start') state.messageStarted = true
-          else if (event?.type === 'content_block_start' && Number.isInteger(event.index)) state.open.add(event.index)
-          else if (event?.type === 'content_block_stop') state.open.delete(event.index)
+          if (event?.type === 'message_start') {
+            state.messageStarted = true
+            state.messageId = event.message?.id ?? null
+          } else if (event?.type === 'content_block_start' && Number.isInteger(event.index)) {
+            state.open.add(event.index)
+            if (!['thinking', 'redacted_thinking', 'text'].includes(event.content_block?.type)) state.toolOutput = true
+          } else if (event?.type === 'content_block_stop') state.open.delete(event.index)
           else if (['message_delta', 'message_stop'].includes(event?.type)) state.terminal = true
         } catch {}
       }
       return onEvent(line)
     },
   }
+}
+
+/**
+ * The same thinking-only ending, proven by the relayed SSE instead of provider
+ * facts: the kernel can append its empty-content verdict without a usable
+ * `kin_provider_result`. Only for replies still buffered in memory; native
+ * handoff hops keep requiring the facts. An empty text block does not count as
+ * output, and the caller's assembled body wins if text was relayed after all.
+ */
+function observedThinkingOnlyFacts(result, downstream) {
+  const usage = result?.usage
+  if (
+    !result ||
+    result.ok ||
+    result.nativeHandoff === true ||
+    result.providerResult ||
+    result.upstreamStatus !== 200 ||
+    result.stopReason !== 'max_tokens' ||
+    result.body?.error?.message !== EMPTY_CONTENT_VERDICT ||
+    !downstream ||
+    downstream.toolOutput ||
+    !/^msg_[A-Za-z0-9_-]+$/.test(downstream.messageId || '') ||
+    typeof result.model !== 'string' ||
+    !Number.isSafeInteger(usage?.input_tokens) ||
+    !Number.isSafeInteger(usage?.output_tokens)
+  )
+    return null
+  return { message_id: downstream.messageId, model: result.model, stop_sequence: null, usage }
 }
 
 /**
@@ -3269,15 +3301,35 @@ export function recoverThinkingOnlyMaxTokens(
   { onEvent, onCommit, downstream = null, strictPassthrough = false, bufferedDownstream = false } = {},
 ) {
   if (strictPassthrough === true) return result
-  const facts = result?.providerResult
+  const observed = bufferedDownstream === true ? observedThinkingOnlyFacts(result, downstream) : null
+  const facts = observed || result?.providerResult
   const writer = typeof onEvent === 'function'
   const terminalSent = !!result?.committed && writer && downstream?.terminal === true
   if (
-    !isRecoverableThinkingOnly(result) ||
+    (!observed && !isRecoverableThinkingOnly(result)) ||
     (result.committed && writer && !downstream) ||
     (terminalSent && bufferedDownstream !== true)
-  )
+  ) {
+    if (result?.body?.error?.message === EMPTY_CONTENT_VERDICT) {
+      console.warn(
+        JSON.stringify({
+          event: 'empty-content-unrecovered',
+          hop: result.hopRequestId ?? null,
+          status: result.status,
+          upstream_status: result.upstreamStatus ?? null,
+          stop_reason: result.stopReason ?? null,
+          committed: !!result.committed,
+          buffered: bufferedDownstream === true,
+          native_handoff: result.nativeHandoff === true,
+          provider_facts: !!result.providerResult,
+          message_id: !!downstream?.messageId,
+          tool_output: !!downstream?.toolOutput,
+          terminal: !!downstream?.terminal,
+        }),
+      )
+    }
     return result
+  }
   const usage = facts.usage
   const body = {
     id: facts.message_id,
@@ -3324,7 +3376,7 @@ export function recoverThinkingOnlyMaxTokens(
       body,
       usage,
       model: facts.model,
-      providerResult: recoveredThinkingOnlyFacts(facts),
+      providerResult: observed ? null : recoveredThinkingOnlyFacts(facts),
       stopReason: 'max_tokens',
       sawMessageStop: true,
       committed,

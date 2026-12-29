@@ -149,6 +149,48 @@ test('in-memory assembly recovers after a relayed terminal without appending fra
   assert.equal(commits, 0)
 })
 
+test('a verdict without provider facts is recovered from the relayed SSE only when proven', async () => {
+  const observed = { providerResult: null, status: 200, upstreamStatus: 200, committed: true }
+  const base = { ...observed, stopReason: 'max_tokens', model: 'claude-sonnet-5', usage }
+  const downstream = {
+    messageStarted: true,
+    messageId: 'msg_observed',
+    toolOutput: false,
+    terminal: true,
+    open: new Set(),
+  }
+  const run = (result = {}, seen = {}, bufferedDownstream = true) =>
+    recoverThinkingOnlyMaxTokens(failed({}, { ...base, ...result }), {
+      onEvent: async () => assert.fail('no frame is appended'),
+      downstream: { ...downstream, ...seen },
+      bufferedDownstream,
+    })
+  const out = await run()
+  assert.equal(out.ok, true)
+  assert.equal(out.status, 200)
+  assert.equal(out.body.id, 'msg_observed')
+  assert.equal(out.usage, usage)
+  assert.equal(out.providerResult, null)
+  assert.equal(isCompleteAssistantMessage(out), true)
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    for (const [result, seen, buffered] of [
+      [{}, {}, false],
+      [{ nativeHandoff: true }],
+      [{ stopReason: 'end_turn' }],
+      [{ upstreamStatus: 502 }],
+      [{ usage: null }],
+      [{ body: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } }],
+      [{}, { toolOutput: true }],
+      [{}, { messageId: null }],
+    ])
+      assert.equal((await run(result, seen, buffered)).ok, false)
+  } finally {
+    console.warn = warn
+  }
+})
+
 test('recovered native handoff reply passes the shared completion contract', async () => {
   for (const committed of [false, true]) {
     const out = await recoverThinkingOnlyMaxTokens(failed({}, { nativeHandoff: true, committed }))
